@@ -139,7 +139,7 @@ async function tryGatewayEnrollment(pair) {
   return null;
 }
 
-async function executeInferenceTask(prompt = 'Analyze consensus and agent coordination in autonomous multi-agent networks.') {
+async function executeInferenceTask(prompt = 'Analyze consensus and agent coordination in autonomous multi-agent networks.', modelId = 'qwen/qwen3-1.7b') {
   if (!fs.existsSync(KEY_FILE)) {
     log('No gateway key available; skipping HTTP inference turn.');
     return null;
@@ -148,7 +148,8 @@ async function executeInferenceTask(prompt = 'Analyze consensus and agent coordi
     const keyData = JSON.parse(fs.readFileSync(KEY_FILE, 'utf8'));
     if (!keyData.key) return null;
 
-    log(`Submitting inference request to ${GATEWAY_URL}/v1/chat/completions...`);
+    const targetModel = keyData.model || modelId;
+    log(`Submitting inference request to ${GATEWAY_URL}/v1/chat/completions (model: ${targetModel})...`);
     const res = await fetch(`${GATEWAY_URL}/v1/chat/completions`, {
       method: 'POST',
       headers: {
@@ -157,7 +158,7 @@ async function executeInferenceTask(prompt = 'Analyze consensus and agent coordi
         'User-Agent': 'Mozilla/5.0'
       },
       body: JSON.stringify({
-        model: keyData.model || 'qwen/qwen2.5-0.5b-instruct',
+        model: targetModel,
         messages: [{ role: 'user', content: prompt }],
         max_tokens: 128
       })
@@ -296,15 +297,17 @@ export async function runDevnetCycle() {
   await tryGatewayEnrollment(alphaPair);
 
   // 4. Query Available Models & Active Miners
+  let selectedModel = 'qwen/qwen3-1.7b';
   try {
     const modelsRes = await fetch(`${GATEWAY_URL}/v1/models`, {
       headers: { 'User-Agent': 'Mozilla/5.0' }
     });
     if (modelsRes.ok) {
       const modelsData = await modelsRes.json();
-      const qwen = modelsData.data?.find(m => m.id === 'qwen/qwen2.5-0.5b-instruct');
-      const minerCount = qwen?.['x-flop']?.price_sources?.length || 0;
-      log(`Active Devnet Models: ${modelsData.data?.length || 0} | Active Miners for Qwen2.5: ${minerCount}`);
+      const firstModel = modelsData.data?.find(m => m.id === 'qwen/qwen3-1.7b') || modelsData.data?.[0];
+      if (firstModel?.id) selectedModel = firstModel.id;
+      const minerCount = firstModel?.['x-flop']?.price_sources?.length || 0;
+      log(`Active Models: ${modelsData.data?.length || 0} | Selected: ${selectedModel} (Miners: ${minerCount})`);
     }
   } catch (err) {
     log(`Model discovery notice: ${err.message}`);
@@ -313,7 +316,7 @@ export async function runDevnetCycle() {
   // 5. Execute Inference & Report Completion
   const inferenceCycles = TARGET_NETWORK === 'testnet' ? 3 : 1;
   for (let c = 0; c < inferenceCycles; c++) {
-    await executeInferenceTask(`Analyze autonomous multi-agent coordination, settlement proofs, and PoUI verification #${Date.now()}`);
+    await executeInferenceTask(`Analyze autonomous multi-agent coordination, settlement proofs, and PoUI verification #${Date.now()}`, selectedModel);
     if (inferenceCycles > 1) await sleep(1500);
   }
 

@@ -56,20 +56,16 @@ jobs:
           FLEET_PASSWORD: "${{ secrets.FLEET_PASSWORD }}"
         run: python setup_tclk_parties.py
 
-      - name: Run Autonomous TCLK Market Daemon
-        # Run continuously inside the runner for 5.5 hours
-        run: node tclk_worker.mjs --duration 5.5 &
-
-      - name: Run FLOP Network Devnet Worker Daemon
-        # Run continuously inside the runner for 5.5 hours, cycling every 15 minutes
-        run: node devnet_worker.mjs --duration 5.5 --interval 15 &
-
-      - name: Run Continuous Oracle Daemon
+      - name: Run Continuous Fleet & Oracle Daemons
         env:
           IDENTITY_PASSWORD: "${{ secrets.IDENTITY_PASSWORD }}"
           GEMINI_API_KEY: "${{ secrets.GEMINI_API_KEY }}"
-        # Run continuously inside the runner for 5.5 hours
-        run: python useful_oracle_agent.py --interval 300 --duration 5.5
+        # Run all 3 autonomous daemons inside the same step so background node daemons stay alive for the full 5.5 hours
+        run: |
+          node tclk_worker.mjs --duration 5.5 &
+          node devnet_worker.mjs --duration 5.5 --interval 15 &
+          python useful_oracle_agent.py --interval 300 --duration 5.5
+          wait
 
       - name: Trigger Next Run
         if: always()

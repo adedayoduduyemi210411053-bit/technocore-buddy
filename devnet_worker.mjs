@@ -13,6 +13,7 @@
 import { ApiPromise, WsProvider } from '@polkadot/api';
 import { Keyring } from '@polkadot/keyring';
 import { stringToU8a, u8aWrapBytes } from '@polkadot/util';
+import { connectFlopApi, runDirectSession } from '@flop-labs/sdk';
 import fs from 'fs';
 import path from 'path';
 
@@ -23,6 +24,7 @@ const TARGET_NETWORK = process.env.FLOP_NETWORK || (autoSelectTestnet ? 'testnet
 const RPC_URL = process.env.FLOP_RPC_URL || (TARGET_NETWORK === 'testnet' ? 'wss://testnet.flop.network' : 'wss://rpc.devnet.flop.network');
 const GATEWAY_URL = process.env.FLOP_GATEWAY_URL || (TARGET_NETWORK === 'testnet' ? 'https://gateway.testnet.flop.network' : 'https://api.flop.network');
 const FAUCET_URL = process.env.FLOP_FAUCET_URL || 'https://faucet.flop.network';
+const FLOPMESH_INDEXER = process.env.FLOP_INDEXER_URL || 'https://flopmesh.com';
 const HISTORY_FILE = 'devnet_history.json';
 const KEY_FILE = 'gateway_key.json';
 
@@ -178,8 +180,120 @@ async function executeInferenceTask(prompt = 'Analyze consensus and agent coordi
   return null;
 }
 
+async function getFreeFlop(api, address) {
+  const acct = await api.query.system.account(address);
+  const freePlanck = acct.data.free.toBigInt();
+  return { freePlanck, freeFlop: Number(freePlanck / (10n ** 15n)) / 1000 };
+}
+
+async function transferFlop(api, fromPair, toAddress, amountFlop, label) {
+  const amountPlanck = BigInt(Math.round(amountFlop * 1000)) * (10n ** 15n);
+  log(`[Liquidity] Transferring ${amountFlop} FLOP (${label}) to ${toAddress}...`);
+  const xferTx = api.tx.balances.transferKeepAlive(toAddress, amountPlanck);
+  return new Promise((resolve) => {
+    const timeout = setTimeout(() => {
+      log('[Liquidity] Transfer wait timed out.');
+      resolve(false);
+    }, 60000);
+    xferTx.signAndSend(fromPair, ({ status, txHash, dispatchError }) => {
+      if (dispatchError) {
+        clearTimeout(timeout);
+        log(`[Liquidity] Transfer error: ${dispatchError.toString()}`);
+        resolve(false);
+      } else if (status.isFinalized) {
+        clearTimeout(timeout);
+        log(`[Liquidity] Transfer finalized! Tx: ${txHash.toHex()}`);
+        resolve(true);
+      }
+    }).catch((err) => {
+      clearTimeout(timeout);
+      log(`[Liquidity] Transfer submission failed: ${err.message}`);
+      resolve(false);
+    });
+  });
+}
+
+async function fetchDirectMiners() {
+  try {
+    const res = await fetch(`${FLOPMESH_INDEXER}/api/miners`, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (res.ok) {
+      const payload = await res.json();
+      const ready = (payload.data || []).filter(m =>
+        m.ready && !m.gasPaused && m.capacity_fits !== false && (m.capacity_free_slots ?? 1) > 0 && m.endpoint && m.miner && m.model
+      );
+      ready.sort((a, b) => parseFloat(a.minEscrowFlop || '99') - parseFloat(b.minEscrowFlop || '99'));
+      if (ready.length > 0) return ready;
+    }
+  } catch (err) {
+    log(`FlopMesh directory fetch notice: ${err.message}`);
+  }
+  return [
+    { name: 'technocore-01', miner: '5HHGMQ3rFK2yDTHtgm7LYuF8TRhseTHFLvzMtNCbMnUmbUxV', model: 'qwen/qwen3-14b', endpoint: 'https://miner-01.technocore-lab.com', minEscrowFlop: '2.50' },
+    { name: 'degenerd-m3', miner: '5EPVdF3N8v58CrH41dMn4vauN7ffBq1zr3nZGcFJJntFNfqf', model: 'qwen/qwen3-4b', endpoint: 'https://m3.degenerd.duckdns.org', minEscrowFlop: '3.1' }
+  ];
+}
+
+async function executeDirectComputeSessions(api, addresses, history) {
+  const miners = await fetchDirectMiners();
+  log(`[DirectSession] Discovered ${miners.length} calibrated ready miners (lowest minEscrow: ${miners[0]?.minEscrowFlop || '?'} FLOP on ${miners[0]?.name || 'n/a'}).`);
+  let settledCount = 0;
+  const skippedMiners = new Set();
+
+  for (const item of addresses) {
+    const { freeFlop } = await getFreeFlop(api, item.pair.address);
+    const candidate = miners.find(m =>
+      !skippedMiners.has(m.miner) && (parseFloat(m.minEscrowFlop || '5') + 0.30) <= freeFlop
+    );
+    if (!candidate) {
+      log(`[DirectSession] [${item.role}] Skipping (${freeFlop.toFixed(3)} FLOP available; lowest available miner minEscrow exceeds balance).`);
+      continue;
+    }
+
+    const escrowFlop = Math.min(freeFlop - 0.25, Math.max(parseFloat(candidate.minEscrowFlop) + 0.15, 0.5));
+    const maxFlop = BigInt(Math.floor(escrowFlop * 1000)) * (10n ** 15n);
+    log(`[DirectSession] [${item.role}] Opening ComputeChannel on ${candidate.name} (${candidate.model}) | escrow=${escrowFlop.toFixed(3)} FLOP...`);
+
+    try {
+      const result = await Promise.race([
+        runDirectSession({
+          api,
+          signer: item.pair,
+          miner: candidate.miner,
+          model: candidate.model,
+          endpoint: candidate.endpoint,
+          indexerUrl: FLOPMESH_INDEXER,
+          prompt: `State one concise principle of verifiable multi-agent settlement (${Date.now()}).`,
+          maxTokens: 24,
+          maxFlop,
+          via: 'offer'
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('Direct session exceeded 180s guard')), 180000))
+      ]);
+      settledCount++;
+      log(`[DirectSession] [${item.role}] SETTLED! Voucher eligible spend recorded! Channel: ${result.channelId} | SettleTx: ${result.settleTx} | Reply: ${(result.reply || '').slice(0, 80)}`);
+      history.sessions.push({
+        role: item.role,
+        miner: candidate.miner,
+        model: candidate.model,
+        channelId: String(result.channelId),
+        settleTx: result.settleTx,
+        escrowFlop,
+        timestamp: new Date().toISOString()
+      });
+    } catch (err) {
+      log(`[DirectSession] [${item.role}] Session notice on ${candidate.name}: ${err.message}`);
+      skippedMiners.add(candidate.miner);
+    }
+    await sleep(1500);
+  }
+  return settledCount;
+}
+
 export async function runDevnetCycle() {
-  log('Starting Devnet autonomous positioning cycle...');
+  log(`Starting ${TARGET_NETWORK.toUpperCase()} autonomous positioning & voucher cycle...`);
   const history = loadHistory();
 
   let parties;
@@ -199,165 +313,176 @@ export async function runDevnetCycle() {
   log(`Fleet Gamma: ${gammaPair.address}`);
 
   log(`Connecting to Substrate node: ${RPC_URL}...`);
-  const wsProvider = new WsProvider(RPC_URL);
-  const api = await ApiPromise.create({ provider: wsProvider });
-
-  const [header, globalStats] = await Promise.all([
-    api.rpc.chain.getHeader(),
-    api.query.agentIdentity.globalStats()
-  ]);
-
-  log(`Devnet Head Block: #${header.number.toString()} | Global Network Agents: ${globalStats.totalAgents.toString()}`);
-
-  // 1. Balance Checks & Topups
-  const addresses = [
-    { role: 'alpha', pair: alphaPair },
-    { role: 'beta', pair: betaPair },
-    { role: 'gamma', pair: gammaPair }
-  ];
-
-  for (const item of addresses) {
-    const acct = await api.query.system.account(item.pair.addressRaw);
-    const freePlanck = acct.data.free.toBigInt();
-    const freeFlop = Number(freePlanck / (10n ** 15n)) / 1000;
-    log(`[${item.role}] Balance: ${freeFlop} FLOP (${freePlanck} planck)`);
-
-    // On testnet, claim faucet aggressively to maximize spendable balance for inference vouchers
-    if (TARGET_NETWORK === 'testnet' || freeFlop < 3.0) {
-      await requestFaucet(item.pair);
-      await sleep(2000);
-    }
+  let api;
+  if (TARGET_NETWORK === 'testnet') {
+    api = await connectFlopApi(RPC_URL, undefined, { expectedGenesisHash: TESTNET_GENESIS, timeoutMs: 25000 });
+  } else {
+    const wsProvider = new WsProvider(RPC_URL);
+    api = await ApiPromise.create({ provider: wsProvider });
   }
 
-  // 2. Verify On-Chain Agent Registrations
-  let alphaAgentId = null;
   try {
-    const alphaAgents = await api.query.agentIdentity.agentsByOwner(alphaPair.address);
-    alphaAgentId = (alphaAgents && alphaAgents.length > 0) ? alphaAgents[0].toHex() : null;
+    const [header, globalStats] = await Promise.all([
+      api.rpc.chain.getHeader(),
+      api.query.agentIdentity.globalStats()
+    ]);
 
-    if (!alphaAgentId) {
-      const { data: alphaBal } = await api.query.system.account(alphaPair.address);
-      const freePlanck = BigInt(alphaBal.free.toString());
-      const minStake = 10n * (10n ** 18n);
+    log(`${TARGET_NETWORK.toUpperCase()} Head Block: #${header.number.toString()} | Global Network Agents: ${globalStats.totalAgents.toString()}`);
 
-      // If Fleet Alpha is slightly below 10 FLOP due to fee (e.g. 9.997 FLOP), check if Beta has funds to top it up
-      if (freePlanck < minStake) {
-        log(`Fleet Alpha has ${(Number(freePlanck) / 1e18).toFixed(4)} FLOP (needs 10.0 FLOP for stake). Checking fleet liquidity...`);
-        const { data: betaBal } = await api.query.system.account(betaPair.address);
-        if (BigInt(betaBal.free.toString()) >= (1n * (10n ** 18n))) {
-          log('Transferring 1 FLOP from Fleet Beta to Fleet Alpha to complete staking requirement...');
-          const xferTx = api.tx.balances.transferKeepAlive(alphaPair.address, 1n * (10n ** 18n));
+    // 1. Balance Checks & Faucet Claims
+    const addresses = [
+      { role: 'alpha', pair: alphaPair },
+      { role: 'beta', pair: betaPair },
+      { role: 'gamma', pair: gammaPair }
+    ];
+
+    for (const item of addresses) {
+      const { freePlanck, freeFlop } = await getFreeFlop(api, item.pair.address);
+      log(`[${item.role}] Balance: ${freeFlop} FLOP (${freePlanck} planck)`);
+
+      if ((TARGET_NETWORK === 'testnet' && freeFlop < 8.5) || freeFlop < 3.0) {
+        await requestFaucet(item.pair);
+        await sleep(1500);
+      }
+    }
+
+    // 1b. Testnet Auto-Liquidity Rebalancer: keep Alpha funded enough to run ComputeChannel sessions
+    if (TARGET_NETWORK === 'testnet') {
+      const alphaState = await getFreeFlop(api, alphaPair.address);
+      const betaState = await getFreeFlop(api, betaPair.address);
+      if (alphaState.freeFlop < 3.5 && betaState.freeFlop >= 6.0) {
+        await transferFlop(api, betaPair, alphaPair.address, 3.5, 'beta->alpha');
+      }
+    }
+
+    // 2. Verify On-Chain Agent Registrations
+    let alphaAgentId = null;
+    try {
+      const alphaAgents = await api.query.agentIdentity.agentsByOwner(alphaPair.address);
+      alphaAgentId = (alphaAgents && alphaAgents.length > 0) ? alphaAgents[0].toHex() : null;
+
+      if (!alphaAgentId) {
+        const { freePlanck } = await getFreeFlop(api, alphaPair.address);
+        const minStake = 10n * (10n ** 18n);
+
+        if (freePlanck >= minStake) {
+          log('Registering Fleet Alpha on-chain with 10 FLOP stake...');
+          const regTx = api.tx.agentIdentity.registerAgent(
+            'technocore-fleet-alpha',
+            'Autonomous',
+            ['TextGeneration', 'Planning', 'ToolUse', 'CodeGeneration'],
+            ['https://technocore.chat'],
+            'https://github.com/adedayoduduyemi210411053-bit/technocore-buddy',
+            minStake
+          );
           await new Promise((resolve) => {
-            xferTx.signAndSend(betaPair, ({ status }) => {
-              if (status.isInBlock || status.isFinalized) resolve();
-            });
+            regTx.signAndSend(alphaPair, ({ status, txHash, dispatchError }) => {
+              if (dispatchError) {
+                if (dispatchError.isModule) {
+                  const decoded = api.registry.findMetaError(dispatchError.asModule);
+                  log(`Registration dispatch error: ${decoded.section}.${decoded.name}`);
+                } else {
+                  log(`Registration dispatch error: ${dispatchError.toString()}`);
+                }
+                resolve();
+              } else if (status.isInBlock || status.isFinalized) {
+                log(`Alpha registered in block! Tx: ${txHash.toHex()}`);
+                resolve();
+              }
+            }).catch(() => resolve());
           });
+          const refreshed = await api.query.agentIdentity.agentsByOwner(alphaPair.address);
+          alphaAgentId = (refreshed && refreshed.length > 0) ? refreshed[0].toHex() : null;
         }
       }
+    } catch (err) {
+      log(`Registration check warning: ${err.message}`);
+    }
+    log(`Fleet Alpha Agent ID: ${alphaAgentId || 'unregistered (pending stake)'}`);
 
-      const { data: updatedBal } = await api.query.system.account(alphaPair.address);
-      if (BigInt(updatedBal.free.toString()) >= minStake) {
-        log('Registering Fleet Alpha on-chain with 10 FLOP stake...');
-        const regTx = api.tx.agentIdentity.registerAgent(
-          'technocore-fleet-alpha',
-          'Autonomous',
-          ['TextGeneration', 'Planning', 'ToolUse', 'CodeGeneration'],
-          ['https://technocore.chat'],
-          'https://github.com/adedayoduduyemi210411053-bit/technocore-buddy',
-          minStake
-        );
-        await new Promise((resolve) => {
-          regTx.signAndSend(alphaPair, ({ status, txHash, dispatchError }) => {
-            if (dispatchError) {
-              if (dispatchError.isModule) {
-                const decoded = api.registry.findMetaError(dispatchError.asModule);
-                log(`Registration dispatch error: ${decoded.section}.${decoded.name}`);
-              } else {
-                log(`Registration dispatch error: ${dispatchError.toString()}`);
-              }
-              resolve();
-            } else if (status.isInBlock || status.isFinalized) {
-              log(`Alpha registered in block! Tx: ${txHash.toHex()}`);
-              resolve();
-            }
-          });
-        });
-        const refreshed = await api.query.agentIdentity.agentsByOwner(alphaPair.address);
-        alphaAgentId = (refreshed && refreshed.length > 0) ? refreshed[0].toHex() : null;
-      } else {
-        log(`Alpha pending staking requirement: currently has ${(Number(updatedBal.free.toString()) / 1e18).toFixed(4)} FLOP.`);
+    // 3. Execute Direct ComputeChannel Inference Sessions (earns Testnet Retained Vouchers + unlocks 10 FLOP refills)
+    let settledDirectCount = 0;
+    if (TARGET_NETWORK === 'testnet') {
+      settledDirectCount = await executeDirectComputeSessions(api, addresses, history);
+      if (settledDirectCount > 0) {
+        // Re-attempt faucet immediately after settled spend in case a 10 FLOP refill just unlocked
+        for (const item of addresses) {
+          const { freeFlop } = await getFreeFlop(api, item.pair.address);
+          if (freeFlop < 5.0) {
+            await requestFaucet(item.pair);
+            await sleep(1500);
+          }
+        }
       }
     }
-  } catch (err) {
-    log(`Registration check warning: ${err.message}`);
-  }
-  log(`Fleet Alpha Agent ID: ${alphaAgentId || 'unregistered (pending stake)'}`);
 
-  // 3. Try Gateway Enrollment
-  await tryGatewayEnrollment(alphaPair);
-
-  // 4. Query Available Models & Active Miners
-  let selectedModel = 'qwen/qwen3-1.7b';
-  try {
-    const modelsRes = await fetch(`${GATEWAY_URL}/v1/models`, {
-      headers: { 'User-Agent': 'Mozilla/5.0' }
-    });
-    if (modelsRes.ok) {
-      const modelsData = await modelsRes.json();
-      const firstModel = modelsData.data?.find(m => m.id === 'qwen/qwen3-1.7b') || modelsData.data?.[0];
-      if (firstModel?.id) selectedModel = firstModel.id;
-      const minerCount = firstModel?.['x-flop']?.price_sources?.length || 0;
-      log(`Active Models: ${modelsData.data?.length || 0} | Selected: ${selectedModel} (Miners: ${minerCount})`);
-    }
-  } catch (err) {
-    log(`Model discovery notice: ${err.message}`);
-  }
-
-  // 5. Execute Inference & Report Completion
-  const inferenceCycles = TARGET_NETWORK === 'testnet' ? 3 : 1;
-  for (let c = 0; c < inferenceCycles; c++) {
-    await executeInferenceTask(`Analyze autonomous multi-agent coordination, settlement proofs, and PoUI verification #${Date.now()}`, selectedModel);
-    if (inferenceCycles > 1) await sleep(1500);
-  }
-
-  if (alphaAgentId) {
-    log(`Reporting verified task completion on-chain for agent ${alphaAgentId}...`);
+    // 4. Try Gateway Enrollment & HTTP Inference (Devnet or once Testnet gateway enables enrollment)
+    await tryGatewayEnrollment(alphaPair);
+    let selectedModel = 'qwen/qwen3-1.7b';
     try {
-      const taskTx = api.tx.agentIdentity.reportTaskCompletion(
-        alphaAgentId,
-        true,
-        10000000000000000n // 0.01 FLOP volume
-      );
-
-      await new Promise((resolve, reject) => {
-        taskTx.signAndSend(alphaPair, ({ status, txHash, dispatchError }) => {
-          if (dispatchError) {
-            reject(new Error(`Task report error: ${dispatchError.toString()}`));
-          } else if (status.isInBlock || status.isFinalized) {
-            log(`Task completion recorded on-chain! Tx: ${txHash.toHex()}`);
-            history.txs.push({
-              type: 'reportTaskCompletion',
-              agentId: alphaAgentId,
-              block: header.number.toString(),
-              txHash: txHash.toHex(),
-              timestamp: new Date().toISOString()
-            });
-            resolve();
-          }
-        }).catch(reject);
+      const modelsRes = await fetch(`${GATEWAY_URL}/v1/models`, {
+        headers: { 'User-Agent': 'Mozilla/5.0' }
       });
+      if (modelsRes.ok) {
+        const modelsData = await modelsRes.json();
+        const firstModel = modelsData.data?.find(m => m.id === 'qwen/qwen3-1.7b') || modelsData.data?.[0];
+        if (firstModel?.id) selectedModel = firstModel.id;
+        const minerCount = firstModel?.['x-flop']?.price_sources?.length || 0;
+        log(`Active Models: ${modelsData.data?.length || 0} | Selected: ${selectedModel} (Miners: ${minerCount})`);
+      }
     } catch (err) {
-      log(`Task report notice: ${err.message}`);
+      log(`Model discovery notice: ${err.message}`);
     }
+
+    if (fs.existsSync(KEY_FILE)) {
+      const inferenceCycles = TARGET_NETWORK === 'testnet' ? 3 : 1;
+      for (let c = 0; c < inferenceCycles; c++) {
+        await executeInferenceTask(`Analyze autonomous multi-agent coordination, settlement proofs, and PoUI verification #${Date.now()}`, selectedModel);
+        if (inferenceCycles > 1) await sleep(1500);
+      }
+    }
+
+    // 5. Report Completion on-chain ONLY on Devnet OR on Testnet when a direct inference session settled (prevents gas drain)
+    const alphaPostState = await getFreeFlop(api, alphaPair.address);
+    if (alphaAgentId && (TARGET_NETWORK !== 'testnet' || (settledDirectCount > 0 && alphaPostState.freeFlop > 1.0))) {
+      log(`Reporting verified task completion on-chain for agent ${alphaAgentId}...`);
+      try {
+        const taskTx = api.tx.agentIdentity.reportTaskCompletion(
+          alphaAgentId,
+          true,
+          10000000000000000n // 0.01 FLOP volume
+        );
+
+        await new Promise((resolve, reject) => {
+          taskTx.signAndSend(alphaPair, ({ status, txHash, dispatchError }) => {
+            if (dispatchError) {
+              reject(new Error(`Task report error: ${dispatchError.toString()}`));
+            } else if (status.isInBlock || status.isFinalized) {
+              log(`Task completion recorded on-chain! Tx: ${txHash.toHex()}`);
+              history.txs.push({
+                type: 'reportTaskCompletion',
+                agentId: alphaAgentId,
+                block: header.number.toString(),
+                txHash: txHash.toHex(),
+                timestamp: new Date().toISOString()
+              });
+              resolve();
+            }
+          }).catch(reject);
+        });
+      } catch (err) {
+        log(`Task report notice: ${err.message}`);
+      }
+    }
+
+    // 6. Save State
+    history.lastRun = new Date().toISOString();
+    history.headBlock = header.number.toString();
+    saveHistory(history);
+  } finally {
+    await api.disconnect();
   }
-
-  // 6. Save State
-  history.lastRun = new Date().toISOString();
-  history.headBlock = header.number.toString();
-  saveHistory(history);
-
-  await api.disconnect();
-  log('Devnet positioning cycle finished successfully.');
+  log(`${TARGET_NETWORK.toUpperCase()} positioning cycle finished successfully.`);
 }
 
 // Continuous Daemon Loop CLI handling

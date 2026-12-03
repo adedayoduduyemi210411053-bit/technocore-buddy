@@ -214,6 +214,40 @@ async function transferFlop(api, fromPair, toAddress, amountFlop, label) {
 }
 
 async function fetchDirectMiners() {
+  // Query live signed session offers first so every selected miner has an active, verified offer
+  try {
+    const offerRes = await fetch(`${FLOPMESH_INDEXER}/api/session-offers?limit=100`, {
+      headers: { 'User-Agent': 'Mozilla/5.0' },
+      signal: AbortSignal.timeout(10000)
+    });
+    if (offerRes.ok) {
+      const payload = await offerRes.json();
+      const byMiner = new Map();
+      for (const row of (payload.data || [])) {
+        if (!row.offer || !row.endpoint || !row.model_slug) continue;
+        if (row.routable === false || (row.capacity_free_slots ?? 1) <= 0) continue;
+        const minEscrowNum = Number(BigInt(row.offer.minEscrow) / (10n ** 15n)) / 1000;
+        const minerAddr = row.offer.miner;
+        const prev = byMiner.get(minerAddr);
+        if (!prev || minEscrowNum < parseFloat(prev.minEscrowFlop)) {
+          byMiner.set(minerAddr, {
+            name: row.endpoint.replace(/^https?:\/\//, '').split('.')[0],
+            miner: minerAddr,
+            model: row.model_slug,
+            endpoint: row.endpoint,
+            minEscrowFlop: minEscrowNum.toFixed(3),
+            freeSlots: row.capacity_free_slots ?? 1
+          });
+        }
+      }
+      const offerReady = [...byMiner.values()];
+      offerReady.sort((a, b) => parseFloat(a.minEscrowFlop) - parseFloat(b.minEscrowFlop));
+      if (offerReady.length > 0) return offerReady;
+    }
+  } catch (err) {
+    log(`FlopMesh offers fetch notice: ${err.message}`);
+  }
+
   try {
     const res = await fetch(`${FLOPMESH_INDEXER}/api/miners`, {
       headers: { 'User-Agent': 'Mozilla/5.0' },
@@ -238,54 +272,59 @@ async function fetchDirectMiners() {
 
 async function executeDirectComputeSessions(api, addresses, history) {
   const miners = await fetchDirectMiners();
-  log(`[DirectSession] Discovered ${miners.length} calibrated ready miners (lowest minEscrow: ${miners[0]?.minEscrowFlop || '?'} FLOP on ${miners[0]?.name || 'n/a'}).`);
+  log(`[DirectSession] Discovered ${miners.length} miners with live signed offers (lowest minEscrow: ${miners[0]?.minEscrowFlop || '?'} FLOP on ${miners[0]?.name || 'n/a'}).`);
   let settledCount = 0;
   const skippedMiners = new Set();
 
   for (const item of addresses) {
     const { freeFlop } = await getFreeFlop(api, item.pair.address);
-    const candidate = miners.find(m =>
+    const affordable = miners.filter(m =>
       !skippedMiners.has(m.miner) && (parseFloat(m.minEscrowFlop || '5') + 0.30) <= freeFlop
     );
-    if (!candidate) {
-      log(`[DirectSession] [${item.role}] Skipping (${freeFlop.toFixed(3)} FLOP available; lowest available miner minEscrow exceeds balance).`);
+    if (affordable.length === 0) {
+      log(`[DirectSession] [${item.role}] Skipping (${freeFlop.toFixed(3)} FLOP available; lowest available offer exceeds balance).`);
       continue;
     }
 
-    const escrowFlop = Math.min(freeFlop - 0.25, Math.max(parseFloat(candidate.minEscrowFlop) + 0.15, 0.5));
-    const maxFlop = BigInt(Math.floor(escrowFlop * 1000)) * (10n ** 15n);
-    log(`[DirectSession] [${item.role}] Opening ComputeChannel on ${candidate.name} (${candidate.model}) | escrow=${escrowFlop.toFixed(3)} FLOP...`);
+    for (let attempt = 0; attempt < Math.min(4, affordable.length); attempt++) {
+      const candidate = affordable[attempt];
+      const escrowFlop = Math.min(freeFlop - 0.25, Math.max(parseFloat(candidate.minEscrowFlop) + 0.15, 0.5));
+      const maxFlop = BigInt(Math.floor(escrowFlop * 1000)) * (10n ** 15n);
+      log(`[DirectSession] [${item.role}] Attempt ${attempt + 1}: opening ComputeChannel on ${candidate.name} (${candidate.model}) | escrow=${escrowFlop.toFixed(3)} FLOP...`);
 
-    try {
-      const result = await Promise.race([
-        runDirectSession({
-          api,
-          signer: item.pair,
+      try {
+        const result = await Promise.race([
+          runDirectSession({
+            api,
+            signer: item.pair,
+            miner: candidate.miner,
+            model: candidate.model,
+            endpoint: candidate.endpoint,
+            indexerUrl: FLOPMESH_INDEXER,
+            prompt: `State one concise principle of verifiable multi-agent settlement (${Date.now()}).`,
+            maxTokens: 24,
+            maxFlop,
+            via: 'offer'
+          }),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('Direct session exceeded 180s guard')), 180000))
+        ]);
+        settledCount++;
+        log(`[DirectSession] [${item.role}] SETTLED! Voucher eligible spend recorded! Channel: ${result.channelId} | SettleTx: ${result.settleTx} | Reply: ${(result.reply || '').slice(0, 80)}`);
+        history.sessions.push({
+          role: item.role,
           miner: candidate.miner,
           model: candidate.model,
-          endpoint: candidate.endpoint,
-          indexerUrl: FLOPMESH_INDEXER,
-          prompt: `State one concise principle of verifiable multi-agent settlement (${Date.now()}).`,
-          maxTokens: 24,
-          maxFlop,
-          via: 'offer'
-        }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error('Direct session exceeded 180s guard')), 180000))
-      ]);
-      settledCount++;
-      log(`[DirectSession] [${item.role}] SETTLED! Voucher eligible spend recorded! Channel: ${result.channelId} | SettleTx: ${result.settleTx} | Reply: ${(result.reply || '').slice(0, 80)}`);
-      history.sessions.push({
-        role: item.role,
-        miner: candidate.miner,
-        model: candidate.model,
-        channelId: String(result.channelId),
-        settleTx: result.settleTx,
-        escrowFlop,
-        timestamp: new Date().toISOString()
-      });
-    } catch (err) {
-      log(`[DirectSession] [${item.role}] Session notice on ${candidate.name}: ${err.message}`);
-      skippedMiners.add(candidate.miner);
+          channelId: String(result.channelId),
+          settleTx: result.settleTx,
+          escrowFlop,
+          timestamp: new Date().toISOString()
+        });
+        break;
+      } catch (err) {
+        log(`[DirectSession] [${item.role}] Session notice on ${candidate.name}: ${err.message}`);
+        skippedMiners.add(candidate.miner);
+      }
+      await sleep(1000);
     }
     await sleep(1500);
   }
@@ -346,12 +385,17 @@ export async function runDevnetCycle() {
       }
     }
 
-    // 1b. Testnet Auto-Liquidity Rebalancer: keep Alpha funded enough to run ComputeChannel sessions
+    // 1b. Testnet Auto-Liquidity Rebalancer: keep all fleet wallets funded above offer minEscrow (~4.8 FLOP)
     if (TARGET_NETWORK === 'testnet') {
       const alphaState = await getFreeFlop(api, alphaPair.address);
       const betaState = await getFreeFlop(api, betaPair.address);
-      if (alphaState.freeFlop < 3.5 && betaState.freeFlop >= 6.0) {
-        await transferFlop(api, betaPair, alphaPair.address, 3.5, 'beta->alpha');
+      const gammaState = await getFreeFlop(api, gammaPair.address);
+      if (alphaState.freeFlop < 4.7) {
+        if (gammaState.freeFlop >= 8.0) {
+          await transferFlop(api, gammaPair, alphaPair.address, 2.6, 'gamma->alpha');
+        } else if (betaState.freeFlop >= 8.0) {
+          await transferFlop(api, betaPair, alphaPair.address, 2.6, 'beta->alpha');
+        }
       }
     }
 

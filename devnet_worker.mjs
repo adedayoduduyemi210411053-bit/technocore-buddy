@@ -52,26 +52,38 @@ function saveHistory(data) {
   fs.writeFileSync(HISTORY_FILE, JSON.stringify(data, null, 2));
 }
 
+const pendingFaucetClaims = new Map();
+
 async function requestFaucet(pair) {
   const address = typeof pair === 'string' ? pair : pair.address;
   log(`Requesting faucet top-up for ${address}...`);
   try {
     if (TARGET_NETWORK === 'testnet' && typeof pair === 'object' && pair.sign) {
-      const nonce = Date.now().toString();
-      const challenge = `flop-faucet-agent/v1|${TESTNET_GENESIS}|${address}|${nonce}`;
-      const sigBytes = pair.sign(u8aWrapBytes(stringToU8a(challenge)));
-      const signature = '0x' + Buffer.from(sigBytes).toString('hex');
+      let cached = pendingFaucetClaims.get(address);
+      if (!cached) {
+        const nonce = Date.now().toString();
+        const challenge = `flop-faucet-agent/v1|${TESTNET_GENESIS}|${address}|${nonce}`;
+        const sigBytes = pair.sign(u8aWrapBytes(stringToU8a(challenge)));
+        const signature = '0x' + Buffer.from(sigBytes).toString('hex');
+        cached = { nonce, signature };
+        pendingFaucetClaims.set(address, cached);
+      }
+
       const res = await fetch(`${FAUCET_URL}/v1/testnet/agent-claims`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
-        body: JSON.stringify({ address, nonce, signature }),
-        signal: AbortSignal.timeout(15000)
+        body: JSON.stringify({ address, nonce: cached.nonce, signature: cached.signature }),
+        signal: AbortSignal.timeout(25000)
       });
       const data = await res.json();
       if (res.ok && data.success) {
+        pendingFaucetClaims.delete(address);
         log(`Testnet faucet funded ${data.amount || 10} FLOP to ${address}! Tx: ${data.txHash}`);
         return data;
       } else {
+        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
+          pendingFaucetClaims.delete(address);
+        }
         log(`Testnet faucet notice (HTTP ${res.status}): ${data.error || JSON.stringify(data)}`);
       }
     } else {

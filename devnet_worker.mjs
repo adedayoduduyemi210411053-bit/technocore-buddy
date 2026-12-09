@@ -12,8 +12,8 @@
 
 import { ApiPromise, WsProvider } from '@polkadot/api';
 import { Keyring } from '@polkadot/keyring';
-import { stringToU8a, u8aWrapBytes } from '@polkadot/util';
-import { connectFlopApi, runDirectSession } from '@flop-labs/sdk';
+import { u8aWrapBytes } from '@polkadot/util';
+import { connectFlopApi, runDirectSession, claimTestnetAgentFunds } from '@flop-labs/sdk';
 import fs from 'fs';
 import path from 'path';
 
@@ -52,40 +52,34 @@ function saveHistory(data) {
   fs.writeFileSync(HISTORY_FILE, JSON.stringify(data, null, 2));
 }
 
-const pendingFaucetClaims = new Map();
+const pendingFaucetNonces = new Map();
 
 async function requestFaucet(pair) {
   const address = typeof pair === 'string' ? pair : pair.address;
   log(`Requesting faucet top-up for ${address}...`);
   try {
     if (TARGET_NETWORK === 'testnet' && typeof pair === 'object' && pair.sign) {
-      let cached = pendingFaucetClaims.get(address);
-      if (!cached) {
-        const nonce = Date.now().toString();
-        const challenge = `flop-faucet-agent/v1|${TESTNET_GENESIS}|${address}|${nonce}`;
-        const sigBytes = pair.sign(u8aWrapBytes(stringToU8a(challenge)));
-        const signature = '0x' + Buffer.from(sigBytes).toString('hex');
-        cached = { nonce, signature };
-        pendingFaucetClaims.set(address, cached);
+      const savedNonce = pendingFaucetNonces.get(address);
+      const result = await claimTestnetAgentFunds(address, {
+        endpoint: FAUCET_URL,
+        ...(savedNonce ? { nonce: savedNonce } : {}),
+        retryBusy: true,
+        timeout: 75000,
+        sign: (msg) => pair.sign(u8aWrapBytes(msg))
+      });
+
+      if (result.success) {
+        pendingFaucetNonces.delete(address);
+        log(`Testnet faucet funded ${result.amount || 10} FLOP to ${address}! Tx: ${result.txHash} (${result.transferStatus || 'ok'})`);
+        return result;
       }
 
-      const res = await fetch(`${FAUCET_URL}/v1/testnet/agent-claims`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json', 'User-Agent': 'Mozilla/5.0' },
-        body: JSON.stringify({ address, nonce: cached.nonce, signature: cached.signature }),
-        signal: AbortSignal.timeout(25000)
-      });
-      const data = await res.json();
-      if (res.ok && data.success) {
-        pendingFaucetClaims.delete(address);
-        log(`Testnet faucet funded ${data.amount || 10} FLOP to ${address}! Tx: ${data.txHash}`);
-        return data;
+      if (result.outcome === 'unknown' && result.nonce) {
+        pendingFaucetNonces.set(address, result.nonce);
       } else {
-        if (res.status >= 400 && res.status < 500 && res.status !== 429) {
-          pendingFaucetClaims.delete(address);
-        }
-        log(`Testnet faucet notice (HTTP ${res.status}): ${data.error || JSON.stringify(data)}`);
+        pendingFaucetNonces.delete(address);
       }
+      log(`Testnet faucet notice (${result.outcome || 'failed'}${result.status ? ` HTTP ${result.status}` : ''}): ${result.error || result.reason || JSON.stringify(result)}`);
     } else {
       const res = await fetch(`${FAUCET_URL}/fund`, {
         method: 'POST',
@@ -313,8 +307,8 @@ async function executeDirectComputeSessions(api, addresses, history) {
             model: candidate.model,
             endpoint: candidate.endpoint,
             indexerUrl: FLOPMESH_INDEXER,
-            prompt: `State one concise principle of verifiable multi-agent settlement (${Date.now()}).`,
-            maxTokens: 24,
+            prompt: `Provide a structured technical analysis (200-250 words) on verifiable autonomous agent inference settlement, TOPLOC metering, and cryptographic auditability across decentralized GPU networks (session timestamp ${Date.now()}).`,
+            maxTokens: 256,
             maxFlop,
             via: 'offer'
           }),

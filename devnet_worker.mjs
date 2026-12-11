@@ -25,6 +25,12 @@ const RPC_URL = process.env.FLOP_RPC_URL || (TARGET_NETWORK === 'testnet' ? 'wss
 const GATEWAY_URL = process.env.FLOP_GATEWAY_URL || (TARGET_NETWORK === 'testnet' ? 'https://gateway.testnet.flop.network' : 'https://api.flop.network');
 const FAUCET_URL = process.env.FLOP_FAUCET_URL || 'https://faucet.flop.network';
 const FLOPMESH_INDEXER = process.env.FLOP_INDEXER_URL || 'https://flopmesh.com';
+// A cooperative settle pays the whole escrow to the miner, so escrow is the session's cost.
+// The faucet only refills after >= minimumRefillSpendFlop (0.425 on /chain) of settled spend.
+const MIN_REFILL_SPEND_FLOP = 0.43;
+const FEE_RESERVE_FLOP = 0.03;
+// Below this a wallet cannot afford even the cheapest offers seen (~0.48 minEscrow), so pool it into alpha.
+const STRANDED_BELOW_FLOP = 0.52;
 const HISTORY_FILE = 'devnet_history.json';
 const KEY_FILE = 'gateway_key.json';
 
@@ -192,28 +198,26 @@ async function getFreeFlop(api, address) {
   return { freePlanck, freeFlop: Number(freePlanck / (10n ** 15n)) / 1000 };
 }
 
-async function transferFlop(api, fromPair, toAddress, amountFlop, label) {
-  const amountPlanck = BigInt(Math.round(amountFlop * 1000)) * (10n ** 15n);
-  log(`[Liquidity] Transferring ${amountFlop} FLOP (${label}) to ${toAddress}...`);
-  const xferTx = api.tx.balances.transferKeepAlive(toAddress, amountPlanck);
+async function sweepFlop(api, fromPair, toAddress, label) {
+  log(`[Liquidity] Sweeping all free FLOP (${label}) to ${toAddress}...`);
   return new Promise((resolve) => {
     const timeout = setTimeout(() => {
-      log('[Liquidity] Transfer wait timed out.');
+      log('[Liquidity] Sweep wait timed out.');
       resolve(false);
-    }, 60000);
-    xferTx.signAndSend(fromPair, ({ status, txHash, dispatchError }) => {
+    }, 120000);
+    api.tx.balances.transferAll(toAddress, false).signAndSend(fromPair, ({ status, txHash, dispatchError }) => {
       if (dispatchError) {
         clearTimeout(timeout);
-        log(`[Liquidity] Transfer error: ${dispatchError.toString()}`);
+        log(`[Liquidity] Sweep error: ${dispatchError.toString()}`);
         resolve(false);
       } else if (status.isFinalized) {
         clearTimeout(timeout);
-        log(`[Liquidity] Transfer finalized! Tx: ${txHash.toHex()}`);
+        log(`[Liquidity] Sweep finalized! Tx: ${txHash.toHex()}`);
         resolve(true);
       }
     }).catch((err) => {
       clearTimeout(timeout);
-      log(`[Liquidity] Transfer submission failed: ${err.message}`);
+      log(`[Liquidity] Sweep submission failed: ${err.message}`);
       resolve(false);
     });
   });
@@ -284,8 +288,10 @@ async function executeDirectComputeSessions(api, addresses, history) {
 
   for (const item of addresses) {
     const { freeFlop } = await getFreeFlop(api, item.pair.address);
+    // Escrow is fully paid on settle: size it to the offer minimum, but never below the faucet refill threshold.
+    const escrowFor = (m) => Math.max(parseFloat(m.minEscrowFlop || '5') + 0.01, MIN_REFILL_SPEND_FLOP);
     const affordable = miners.filter(m =>
-      !skippedMiners.has(m.miner) && (parseFloat(m.minEscrowFlop || '5') + 0.30) <= freeFlop
+      !skippedMiners.has(m.miner) && escrowFor(m) + FEE_RESERVE_FLOP <= freeFlop
     );
     if (affordable.length === 0) {
       log(`[DirectSession] [${item.role}] Skipping (${freeFlop.toFixed(3)} FLOP available; lowest available offer exceeds balance).`);
@@ -294,7 +300,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
 
     for (let attempt = 0; attempt < Math.min(4, affordable.length); attempt++) {
       const candidate = affordable[attempt];
-      const escrowFlop = Math.min(freeFlop - 0.25, Math.max(parseFloat(candidate.minEscrowFlop) + 0.15, 0.5));
+      const escrowFlop = escrowFor(candidate);
       const maxFlop = BigInt(Math.floor(escrowFlop * 1000)) * (10n ** 15n);
       log(`[DirectSession] [${item.role}] Attempt ${attempt + 1}: opening ComputeChannel on ${candidate.name} (${candidate.model}) | escrow=${escrowFlop.toFixed(3)} FLOP...`);
 
@@ -391,16 +397,13 @@ export async function runDevnetCycle() {
       }
     }
 
-    // 1b. Testnet Auto-Liquidity Rebalancer: keep all fleet wallets funded above offer minEscrow (~4.8 FLOP)
+    // 1b. Testnet liquidity pooling: a wallet too small to open any session on its own is stranded
+    // (no session -> no spend -> no faucet refill), so sweep its dust into alpha where it can combine.
     if (TARGET_NETWORK === 'testnet') {
-      const alphaState = await getFreeFlop(api, alphaPair.address);
-      const betaState = await getFreeFlop(api, betaPair.address);
-      const gammaState = await getFreeFlop(api, gammaPair.address);
-      if (alphaState.freeFlop < 4.7) {
-        if (gammaState.freeFlop >= 8.0) {
-          await transferFlop(api, gammaPair, alphaPair.address, 2.6, 'gamma->alpha');
-        } else if (betaState.freeFlop >= 8.0) {
-          await transferFlop(api, betaPair, alphaPair.address, 2.6, 'beta->alpha');
+      for (const item of addresses.filter(a => a.role !== 'alpha')) {
+        const { freeFlop } = await getFreeFlop(api, item.pair.address);
+        if (freeFlop >= 0.05 && freeFlop < STRANDED_BELOW_FLOP) {
+          await sweepFlop(api, item.pair, alphaPair.address, `${item.role}->alpha`);
         }
       }
     }

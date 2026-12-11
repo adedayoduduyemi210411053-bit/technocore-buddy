@@ -25,9 +25,10 @@ const RPC_URL = process.env.FLOP_RPC_URL || (TARGET_NETWORK === 'testnet' ? 'wss
 const GATEWAY_URL = process.env.FLOP_GATEWAY_URL || (TARGET_NETWORK === 'testnet' ? 'https://gateway.testnet.flop.network' : 'https://api.flop.network');
 const FAUCET_URL = process.env.FLOP_FAUCET_URL || 'https://faucet.flop.network';
 const FLOPMESH_INDEXER = process.env.FLOP_INDEXER_URL || 'https://flopmesh.com';
-// A cooperative settle pays the whole escrow to the miner, so escrow is the session's cost.
-// The faucet only refills after >= minimumRefillSpendFlop (0.425 on /chain) of settled spend.
-const MIN_REFILL_SPEND_FLOP = 0.43;
+// A cooperative settle pays the whole escrow out, so escrow is the session's cost. The miner receives
+// 85% of it (computeChannel.inferenceFeeMinerSharePpt = 850), and the faucet refills only after
+// >= minimumRefillSpendFlop (0.425 on /chain) of miner-paid spend: escrow must be >= 0.5 FLOP.
+const MIN_REFILL_SPEND_FLOP = 0.505;
 const FEE_RESERVE_FLOP = 0.03;
 // Cheapest offers seen are ~0.48 minEscrow; below this a wallet cannot open any session.
 const MIN_SESSION_BALANCE_FLOP = 0.52;

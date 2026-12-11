@@ -29,8 +29,8 @@ const FLOPMESH_INDEXER = process.env.FLOP_INDEXER_URL || 'https://flopmesh.com';
 // The faucet only refills after >= minimumRefillSpendFlop (0.425 on /chain) of settled spend.
 const MIN_REFILL_SPEND_FLOP = 0.43;
 const FEE_RESERVE_FLOP = 0.03;
-// Below this a wallet cannot afford even the cheapest offers seen (~0.48 minEscrow), so pool it into alpha.
-const STRANDED_BELOW_FLOP = 0.52;
+// Cheapest offers seen are ~0.48 minEscrow; below this a wallet cannot open any session.
+const MIN_SESSION_BALANCE_FLOP = 0.52;
 const SNIPE_WINDOW_MS = 12 * 60 * 1000;
 const SNIPE_POLL_MS = 20 * 1000;
 const HISTORY_FILE = 'devnet_history.json';
@@ -200,31 +200,6 @@ async function getFreeFlop(api, address) {
   return { freePlanck, freeFlop: Number(freePlanck / (10n ** 15n)) / 1000 };
 }
 
-async function sweepFlop(api, fromPair, toAddress, label) {
-  log(`[Liquidity] Sweeping all free FLOP (${label}) to ${toAddress}...`);
-  return new Promise((resolve) => {
-    const timeout = setTimeout(() => {
-      log('[Liquidity] Sweep wait timed out.');
-      resolve(false);
-    }, 120000);
-    api.tx.balances.transferAll(toAddress, false).signAndSend(fromPair, ({ status, txHash, dispatchError }) => {
-      if (dispatchError) {
-        clearTimeout(timeout);
-        log(`[Liquidity] Sweep error: ${dispatchError.toString()}`);
-        resolve(false);
-      } else if (status.isFinalized) {
-        clearTimeout(timeout);
-        log(`[Liquidity] Sweep finalized! Tx: ${txHash.toHex()}`);
-        resolve(true);
-      }
-    }).catch((err) => {
-      clearTimeout(timeout);
-      log(`[Liquidity] Sweep submission failed: ${err.message}`);
-      resolve(false);
-    });
-  });
-}
-
 export async function fetchDirectMiners(api = null) {
   // Query live signed session offers first so every selected miner has an active, verified offer
   try {
@@ -318,7 +293,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
 
     // Cheap offers appear briefly and are taken within minutes. A wallet that could afford the cheapest
     // offers ever seen watches the listing for a while (once per cycle) instead of waiting 15 minutes.
-    if (affordable.length === 0 && !snipeWindowUsed && freeFlop >= STRANDED_BELOW_FLOP) {
+    if (affordable.length === 0 && !snipeWindowUsed && freeFlop >= MIN_SESSION_BALANCE_FLOP) {
       snipeWindowUsed = true;
       const until = Date.now() + SNIPE_WINDOW_MS;
       log(`[DirectSession] [${item.role}] Watching offers for up to ${SNIPE_WINDOW_MS / 60000} min for one within ${freeFlop.toFixed(3)} FLOP...`);
@@ -397,12 +372,8 @@ export async function runDevnetCycle() {
 
   const keyring = new Keyring({ type: 'ed25519', ss58Format: 42 });
   const alphaPair = keyring.addFromSeed(Buffer.from(parties.alpha.seed, 'hex'));
-  const betaPair = keyring.addFromSeed(Buffer.from(parties.beta.seed, 'hex'));
-  const gammaPair = keyring.addFromSeed(Buffer.from(parties.gamma.seed, 'hex'));
 
   log(`Fleet Alpha: ${alphaPair.address}`);
-  log(`Fleet Beta:  ${betaPair.address}`);
-  log(`Fleet Gamma: ${gammaPair.address}`);
 
   log(`Connecting to Substrate node: ${RPC_URL}...`);
   let api;
@@ -423,9 +394,9 @@ export async function runDevnetCycle() {
 
     // 1. Balance Checks & Faucet Claims
     const addresses = [
-      { role: 'alpha', pair: alphaPair },
-      { role: 'beta', pair: betaPair },
-      { role: 'gamma', pair: gammaPair }
+      // Alpha only: wallets under common control are scored as one participant, so extra wallets earn
+      // nothing extra and only add faucet claims and transfers that look like splitting activity.
+      { role: 'alpha', pair: alphaPair }
     ];
 
     for (const item of addresses) {
@@ -435,17 +406,6 @@ export async function runDevnetCycle() {
       if ((TARGET_NETWORK === 'testnet' && freeFlop < 8.5) || freeFlop < 3.0) {
         await requestFaucet(item.pair);
         await sleep(1500);
-      }
-    }
-
-    // 1b. Testnet liquidity pooling: a wallet too small to open any session on its own is stranded
-    // (no session -> no spend -> no faucet refill), so sweep its dust into alpha where it can combine.
-    if (TARGET_NETWORK === 'testnet') {
-      for (const item of addresses.filter(a => a.role !== 'alpha')) {
-        const { freeFlop } = await getFreeFlop(api, item.pair.address);
-        if (freeFlop >= 0.05 && freeFlop < STRANDED_BELOW_FLOP) {
-          await sweepFlop(api, item.pair, alphaPair.address, `${item.role}->alpha`);
-        }
       }
     }
 

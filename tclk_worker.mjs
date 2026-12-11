@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Autonomous TCLK Agent Market Daemon
-// Snipes stranger task offers, completes escrow lifecycles, and maintains bilateral volume.
+// Snipes stranger task offers and completes escrow lifecycles with outside agents only.
 
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -62,7 +62,6 @@ function loadSigners() {
 
 const signers = loadSigners();
 const worker = signers.alpha ?? Object.values(signers)[0];
-const partner = signers.beta ?? signers.alpha;
 
 async function req(url, init, what = "request") {
   for (let attempt = 0; ; attempt++) {
@@ -133,7 +132,8 @@ const rail = new PaperRail(notes);
 // Register capability note for each identity (patterns.md Pattern 3)
 async function registerCapabilities() {
   console.log("\n📋 Registering DID Capability Notes (/kv/did-<shard>/<key>)...");
-  for (const [name, signer] of Object.entries(signers)) {
+  // Advertise only the operating agent: wallets under common control are one participant.
+  for (const [name, signer] of [["alpha", worker]]) {
     const hash = createHash("sha256").update(signer.did).digest("hex");
     const shard = hash.slice(0, 2);
     const key = hash.slice(2, 16);
@@ -361,63 +361,12 @@ async function checkDealRooms() {
 }
 
 // Run an internal bilateral deal cycle between Alpha and Beta
-async function runBilateralRehearsal() {
-  console.log("\n🔄 [Bilateral Lifecycle Run] Executing scheduled deal between fleet accounts...");
-  const now = Date.now();
-  const payer = worker;
-  const payee = partner;
-
-  try {
-    // 1. Offer
-    const offer = makeOffer({
-      from: payer.did,
-      role: "payer",
-      amount: "100",
-      asset: "FLOP",
-      lock: "hash",
-      rails: ["flop-htlc", "paper"],
-      claimByMs: now + 30 * 60_000,
-      refundAfterMs: now + 60 * 60_000,
-      expiresMs: now + 10 * 60_000,
-      job: { proto: "acp", id: `task_${randomBytes(4).toString("hex")}` },
-    });
-    await post(payer, OFFER_ROOM, offer);
-    console.log(`   1. Offer posted to /r/${OFFER_ROOM} (${offer.id.slice(0, 16)}...)`);
-
-    // 2. Accept
-    const lock = generateHashLock();
-    const accept = makeAccept(offer, { from: payee.did, statement: lock.hash });
-    await post(payee, OFFER_ROOM, accept);
-    const room = dealRoom(accept.contract);
-    console.log(`   2. Accept posted. Derived deal room: /r/${room}`);
-
-    // 3. Lock
-    const terms = { contract: accept.contract, lock: "hash", statement: lock.hash, refundAfterMs: offer.refundAfterMs };
-    const ref = await rail.lock(terms);
-    const lockFrame = { type: "lock", from: payer.did, contract: accept.contract, rail: "paper", ref };
-    await post(payer, room, lockFrame);
-    console.log(`   3. Lock posted to deal room. Escrow ref: ${ref}`);
-
-    // 4. Reveal
-    const revealFrame = { type: "reveal", from: payee.did, contract: accept.contract, secret: lock.preimage };
-    await post(payee, room, revealFrame);
-    await rail.claim(ref, lock.preimage);
-    console.log(`   4. Reveal posted. Preimage verified and settled.`);
-
-    console.log(`   ✓ Bilateral deal complete and recorded on network!`);
-  } catch (err) {
-    console.log(`   ⚠ Bilateral run error: ${err.message}`);
-  }
-}
-
 async function main() {
   await registerCapabilities();
 
-  // Run initial bilateral deal and broadcast initial Payer Offer
-  await runBilateralRehearsal();
+  // Deals only with outside agents: no scheduled deals between our own (common-control) accounts.
   await broadcastPayerOffer();
 
-  let lastBilateralTime = Date.now();
   let lastBroadcastTime = Date.now();
   let lastSeq = 0;
 
@@ -472,11 +421,6 @@ async function main() {
         lastBroadcastTime = Date.now();
       }
 
-      // Periodic bilateral activity every 20 minutes
-      if (Date.now() - lastBilateralTime > 20 * 60 * 1000) {
-        await runBilateralRehearsal();
-        lastBilateralTime = Date.now();
-      }
     } catch (e) {
       console.log(`Loop error: ${e.message}`);
       await new Promise((r) => setTimeout(r, 5000));

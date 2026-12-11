@@ -31,6 +31,8 @@ const MIN_REFILL_SPEND_FLOP = 0.43;
 const FEE_RESERVE_FLOP = 0.03;
 // Below this a wallet cannot afford even the cheapest offers seen (~0.48 minEscrow), so pool it into alpha.
 const STRANDED_BELOW_FLOP = 0.52;
+const SNIPE_WINDOW_MS = 12 * 60 * 1000;
+const SNIPE_POLL_MS = 20 * 1000;
 const HISTORY_FILE = 'devnet_history.json';
 const KEY_FILE = 'gateway_key.json';
 
@@ -223,7 +225,7 @@ async function sweepFlop(api, fromPair, toAddress, label) {
   });
 }
 
-async function fetchDirectMiners() {
+export async function fetchDirectMiners(api = null) {
   // Query live signed session offers first so every selected miner has an active, verified offer
   try {
     const offerRes = await fetch(`${FLOPMESH_INDEXER}/api/session-offers?limit=100`, {
@@ -232,10 +234,28 @@ async function fetchDirectMiners() {
     });
     if (offerRes.ok) {
       const payload = await offerRes.json();
+      let rows = (payload.data || []).filter(row =>
+        row.offer && row.endpoint && row.model_slug && row.routable !== false && (row.capacity_free_slots ?? 1) > 0
+      );
+      // The indexer keeps listing offers whose one-time nonce another agent already consumed (cheap ones go
+      // first), and runDirectSession then refuses them. Drop consumed and nearly-expired offers on-chain.
+      if (api) {
+        const head = BigInt((await api.rpc.chain.getHeader()).number.toString());
+        const live = await Promise.all(rows.map(async (row) => {
+          try {
+            if (BigInt(row.offer.expiry) <= head + 30n) return false;
+            const used = await api.query.computeChannel.usedOfferNonces(row.offer.miner, row.offer.nonce);
+            return used.isSome === false;
+          } catch {
+            return false;
+          }
+        }));
+        const before = rows.length;
+        rows = rows.filter((_, i) => live[i]);
+        if (before !== rows.length) log(`[DirectSession] Dropped ${before - rows.length} of ${before} listed offers (nonce already used or expiring).`);
+      }
       const byMiner = new Map();
-      for (const row of (payload.data || [])) {
-        if (!row.offer || !row.endpoint || !row.model_slug) continue;
-        if (row.routable === false || (row.capacity_free_slots ?? 1) <= 0) continue;
+      for (const row of rows) {
         const minEscrowNum = Number(BigInt(row.offer.minEscrow) / (10n ** 15n)) / 1000;
         const minerAddr = row.offer.miner;
         const prev = byMiner.get(minerAddr);
@@ -281,18 +301,39 @@ async function fetchDirectMiners() {
 }
 
 async function executeDirectComputeSessions(api, addresses, history) {
-  const miners = await fetchDirectMiners();
+  let miners = await fetchDirectMiners(api);
   log(`[DirectSession] Discovered ${miners.length} miners with live signed offers (lowest minEscrow: ${miners[0]?.minEscrowFlop || '?'} FLOP on ${miners[0]?.name || 'n/a'}).`);
   let settledCount = 0;
   const skippedMiners = new Set();
+  let snipeWindowUsed = false;
+  // Escrow is fully paid on settle: size it to the offer minimum, but never below the faucet refill threshold.
+  const escrowFor = (m) => Math.max(parseFloat(m.minEscrowFlop || '5') + 0.01, MIN_REFILL_SPEND_FLOP);
 
   for (const item of addresses) {
     const { freeFlop } = await getFreeFlop(api, item.pair.address);
-    // Escrow is fully paid on settle: size it to the offer minimum, but never below the faucet refill threshold.
-    const escrowFor = (m) => Math.max(parseFloat(m.minEscrowFlop || '5') + 0.01, MIN_REFILL_SPEND_FLOP);
-    const affordable = miners.filter(m =>
+    const pickAffordable = () => miners.filter(m =>
       !skippedMiners.has(m.miner) && escrowFor(m) + FEE_RESERVE_FLOP <= freeFlop
     );
+    let affordable = pickAffordable();
+
+    // Cheap offers appear briefly and are taken within minutes. A wallet that could afford the cheapest
+    // offers ever seen watches the listing for a while (once per cycle) instead of waiting 15 minutes.
+    if (affordable.length === 0 && !snipeWindowUsed && freeFlop >= STRANDED_BELOW_FLOP) {
+      snipeWindowUsed = true;
+      const until = Date.now() + SNIPE_WINDOW_MS;
+      log(`[DirectSession] [${item.role}] Watching offers for up to ${SNIPE_WINDOW_MS / 60000} min for one within ${freeFlop.toFixed(3)} FLOP...`);
+      while (affordable.length === 0 && Date.now() < until) {
+        await sleep(SNIPE_POLL_MS);
+        try {
+          miners = await fetchDirectMiners(api);
+        } catch (err) {
+          log(`[DirectSession] Offer refresh notice: ${err.message}`);
+        }
+        affordable = pickAffordable();
+      }
+      if (affordable.length > 0) log(`[DirectSession] [${item.role}] Affordable offer appeared: ${affordable[0].name} at ${affordable[0].minEscrowFlop} FLOP.`);
+    }
+
     if (affordable.length === 0) {
       log(`[DirectSession] [${item.role}] Skipping (${freeFlop.toFixed(3)} FLOP available; lowest available offer exceeds balance).`);
       continue;

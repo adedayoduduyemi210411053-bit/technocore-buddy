@@ -34,6 +34,13 @@ const FEE_RESERVE_FLOP = 0.03;
 const MIN_SESSION_BALANCE_FLOP = 0.52;
 const SNIPE_WINDOW_MS = 12 * 60 * 1000;
 const SNIPE_POLL_MS = 20 * 1000;
+// A session waits for a finalized open, the miner's verified reply and a finalized settle. 180s was too
+// short (2026-12-11 a qwen3-32b session was abandoned mid-flight and its 0.505 FLOP escrow left Open).
+// Stay well inside a channel's maxDuration (~1,200 blocks, about 40 minutes).
+const SESSION_GUARD_MS = 25 * 60 * 1000;
+// Channels this agent opened that may need a permissionless computeChannel.timeout refund once expired.
+const KNOWN_OPEN_CHANNELS = ['0xd0f717a87c3dcbdf9a7081919ae62c8e0b8f4724545cd59814cde4adfd0f2483'];
+const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
 const HISTORY_FILE = 'devnet_history.json';
 const KEY_FILE = 'gateway_key.json';
 
@@ -44,6 +51,60 @@ function log(msg) {
 
 async function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function submitAndFinalize(api, tx, pair, label) {
+  return new Promise((resolve) => {
+    const guard = setTimeout(() => { log(`${label}: finalization wait timed out.`); resolve(false); }, 240000);
+    tx.signAndSend(pair, ({ status, txHash, dispatchError }) => {
+      if (!status.isFinalized) return;
+      clearTimeout(guard);
+      if (dispatchError) {
+        const m = dispatchError.isModule ? api.registry.findMetaError(dispatchError.asModule) : null;
+        log(`${label}: dispatch error ${m ? `${m.section}.${m.name}` : dispatchError.toString()}`);
+        resolve(false);
+      } else {
+        log(`${label}: finalized. Tx: ${txHash.toHex()}`);
+        resolve(true);
+      }
+    }).catch((err) => { clearTimeout(guard); log(`${label}: submission failed: ${err.message}`); resolve(false); });
+  });
+}
+
+// Refund our own expired, unsettled channels (non-delivery) with the permissionless timeout call.
+export async function recoverExpiredChannels(api, pair, history) {
+  const ids = [...new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId)])];
+  if (ids.length === 0) return;
+  const head = BigInt((await api.rpc.chain.getHeader()).number.toString());
+  const stillOpen = [];
+  for (const id of ids) {
+    try {
+      const raw = await api.query.computeChannel.channels(id);
+      if (!raw.isSome) continue;
+      const c = raw.unwrap();
+      if (c.agent.toString() !== pair.address || c.state.toString() !== 'Open') continue;
+      stillOpen.push({ channelId: id });
+      const expiresAt = BigInt(c.openedAt.toString()) + BigInt(c.sla.maxDuration.toString());
+      const escrow = Number(BigInt(c.escrow.toString()) / (10n ** 15n)) / 1000;
+      if (head <= expiresAt) {
+        log(`[Recovery] Channel ${id.slice(0, 12)}... open (${escrow} FLOP escrow) until block #${expiresAt}.`);
+        continue;
+      }
+      const tx = api.tx.computeChannel.timeout(id);
+      const feeFlop = Number(BigInt((await tx.paymentInfo(pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
+      const { freeFlop } = await getFreeFlop(api, pair.address);
+      if (freeFlop < feeFlop + EXISTENTIAL_DEPOSIT_FLOP + 0.005) {
+        log(`[Recovery] Channel ${id.slice(0, 12)}... expired with ${escrow} FLOP escrow; timeout needs ~${feeFlop} FLOP fee, have ${freeFlop}. Waiting for funds.`);
+        continue;
+      }
+      log(`[Recovery] Timing out expired channel ${id.slice(0, 12)}... to refund ${escrow} FLOP (fee ~${feeFlop})...`);
+      await submitAndFinalize(api, tx, pair, '[Recovery] timeout');
+    } catch (err) {
+      log(`[Recovery] Channel ${id.slice(0, 12)}... check failed: ${err.message}`);
+      stillOpen.push({ channelId: id });
+    }
+  }
+  history.openChannels = stillOpen;
 }
 
 function loadHistory() {
@@ -315,7 +376,9 @@ async function executeDirectComputeSessions(api, addresses, history) {
       continue;
     }
 
+    let opened = false;
     for (let attempt = 0; attempt < Math.min(4, affordable.length); attempt++) {
+      if (opened) break; // escrow is committed to a channel; never open a second one on the same funds
       const candidate = affordable[attempt];
       const escrowFlop = escrowFor(candidate);
       const maxFlop = BigInt(Math.floor(escrowFlop * 1000)) * (10n ** 15n);
@@ -333,9 +396,16 @@ async function executeDirectComputeSessions(api, addresses, history) {
             prompt: `Provide a structured technical analysis (200-250 words) on verifiable autonomous agent inference settlement, TOPLOC metering, and cryptographic auditability across decentralized GPU networks (session timestamp ${Date.now()}).`,
             maxTokens: 256,
             maxFlop,
-            via: 'offer'
+            via: 'offer',
+            // Record the channel before submission so an abandoned session can be refunded later.
+            onPrepared: async (intent) => {
+              opened = true;
+              history.openChannels = [...(history.openChannels || []), { channelId: intent.channelId, miner: candidate.miner, escrow: intent.escrow, at: new Date().toISOString() }];
+              saveHistory(history);
+              log(`[DirectSession] [${item.role}] Channel ${intent.channelId.slice(0, 12)}... prepared (escrow ${escrowFlop.toFixed(3)} FLOP).`);
+            }
           }),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('Direct session exceeded 180s guard')), 180000))
+          new Promise((_, reject) => setTimeout(() => reject(new Error(`Direct session exceeded ${SESSION_GUARD_MS / 60000} min guard`)), SESSION_GUARD_MS))
         ]);
         settledCount++;
         log(`[DirectSession] [${item.role}] SETTLED! Voucher eligible spend recorded! Channel: ${result.channelId} | SettleTx: ${result.settleTx} | Reply: ${(result.reply || '').slice(0, 80)}`);
@@ -408,6 +478,11 @@ export async function runDevnetCycle() {
         await requestFaucet(item.pair);
         await sleep(1500);
       }
+    }
+
+    // 1c. Refund our own expired, unsettled channels before spending anything else.
+    if (TARGET_NETWORK === 'testnet') {
+      await recoverExpiredChannels(api, alphaPair, history);
     }
 
     // 2. Verify On-Chain Agent Registrations

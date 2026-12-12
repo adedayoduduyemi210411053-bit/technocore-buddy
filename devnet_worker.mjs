@@ -41,6 +41,10 @@ const SESSION_GUARD_MS = 25 * 60 * 1000;
 // Channels this agent opened that may need a permissionless computeChannel.timeout refund once expired.
 const KNOWN_OPEN_CHANNELS = ['0xd0f717a87c3dcbdf9a7081919ae62c8e0b8f4724545cd59814cde4adfd0f2483'];
 const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
+// Testnet fees swing with transactionPayment.nextFeeMultiplier (1x on Dec 11, 41x on Dec 12). An opening
+// fee is ~0.014 FLOP at 1x but ~0.57 at 51x, so never open a session above this multiplier.
+const MAX_FEE_MULTIPLIER = 2;
+const MAX_FEE_MULTIPLIER_RAW = BigInt(MAX_FEE_MULTIPLIER) * (10n ** 18n);
 const HISTORY_FILE = 'devnet_history.json';
 const KEY_FILE = 'gateway_key.json';
 
@@ -93,7 +97,7 @@ export async function recoverExpiredChannels(api, pair, history) {
       const tx = api.tx.computeChannel.timeout(id);
       const feeFlop = Number(BigInt((await tx.paymentInfo(pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
       const { freeFlop } = await getFreeFlop(api, pair.address);
-      if (freeFlop < feeFlop + EXISTENTIAL_DEPOSIT_FLOP + 0.005) {
+      if (freeFlop < feeFlop + EXISTENTIAL_DEPOSIT_FLOP + 0.0005) {
         log(`[Recovery] Channel ${id.slice(0, 12)}... expired with ${escrow} FLOP escrow; timeout needs ~${feeFlop} FLOP fee, have ${freeFlop}. Waiting for funds.`);
         continue;
       }
@@ -338,6 +342,15 @@ export async function fetchDirectMiners(api = null) {
 }
 
 async function executeDirectComputeSessions(api, addresses, history) {
+  try {
+    const multRaw = BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString());
+    if (multRaw > MAX_FEE_MULTIPLIER_RAW) {
+      log(`[DirectSession] Fee multiplier ${(Number(multRaw / (10n ** 15n)) / 1000).toFixed(2)}x is above ${MAX_FEE_MULTIPLIER}x; not opening sessions this cycle.`);
+      return 0;
+    }
+  } catch (err) {
+    log(`[DirectSession] Fee multiplier read notice: ${err.message}`);
+  }
   let miners = await fetchDirectMiners(api);
   log(`[DirectSession] Discovered ${miners.length} miners with live signed offers (lowest minEscrow: ${miners[0]?.minEscrowFlop || '?'} FLOP on ${miners[0]?.name || 'n/a'}).`);
   let settledCount = 0;
@@ -396,6 +409,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
             prompt: `Provide a structured technical analysis (200-250 words) on verifiable autonomous agent inference settlement, TOPLOC metering, and cryptographic auditability across decentralized GPU networks (session timestamp ${Date.now()}).`,
             maxTokens: 256,
             maxFlop,
+            maxFeeMultiplierRaw: MAX_FEE_MULTIPLIER_RAW,
             via: 'offer',
             // Record the channel before submission so an abandoned session can be refunded later.
             onPrepared: async (intent) => {

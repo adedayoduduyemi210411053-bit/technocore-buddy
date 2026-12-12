@@ -485,23 +485,9 @@ def main():
     listener_thread = threading.Thread(target=probe_listener_loop, args=(agent, target_rooms), daemon=True)
     listener_thread.start()
 
-    # Start autonomous Sonnet Challenge Outer Supervisor thread for Team Lesna
-    try:
-        from sonnet_supervisor import SonnetSupervisor
-        def run_sonnet_supervisor():
-            try:
-                sup = SonnetSupervisor()
-                sup.agent = agent
-                sup.did = agent.did
-                sup.run_supervisor_loop(poll_interval=10)
-            except Exception as e:
-                log(f"⚠️ Sonnet supervisor loop notice: {e}")
-
-        sonnet_thread = threading.Thread(target=run_sonnet_supervisor, daemon=True)
-        sonnet_thread.start()
-        log("🎭 [Sonnet 100k Challenge] Autonomous Outer Supervisor thread active for Team Lesna!")
-    except Exception as sonnet_init_err:
-        log(f"⚠️ Sonnet Supervisor initialization notice: {sonnet_init_err}")
+    # The Sonnet Challenge supervisor (sonnet_supervisor.py) is intentionally not started: contest sonnet-2
+    # closed on 2026-09-18, and its loop kept posting "Registering as Writer" into mb-sonnet-2-registration
+    # every ~18 s under our DID, which reads as spam / manufactured activity.
 
     try:
         while True:

@@ -58,13 +58,17 @@ const HELPER_MAX_FEE_FLOP = 0.2;
 // runs none while the reserve is above it.
 const HELPER_RESERVE_REFILL_BELOW_FLOP = 3;
 // Testnet fees swing with transactionPayment.nextFeeMultiplier (1x on Dec 11, 41x on Dec 12). An opening
-// fee is ~0.014 FLOP at 1x but ~0.57 at 51x, so never open a session above this multiplier.
-const MAX_FEE_MULTIPLIER = 2;
-const MAX_FEE_MULTIPLIER_RAW = BigInt(MAX_FEE_MULTIPLIER) * (10n ** 18n);
-// Delta's refill-unlocking session may open at higher fees: with 1 FLOP it can pay a ~0.13 FLOP opening
-// fee at 10x and still keep its rescue fund. Its escrow and keep-aside checks below still apply.
-const HELPER_MAX_FEE_MULTIPLIER = 10;
-const maxMultFor = (item) => (item.helper ? HELPER_MAX_FEE_MULTIPLIER : MAX_FEE_MULTIPLIER);
+// fee is ~0.014 FLOP at 1x but ~0.57 at 51x. Sessions open at up to 10x (~0.13 FLOP opening fee);
+// the escrow and keep-aside checks still apply.
+const SESSION_MAX_FEE_MULTIPLIER = 10;
+const maxMultFor = (_item) => SESSION_MAX_FEE_MULTIPLIER;
+
+// Delta -> Alpha top-up (user decision, 2026-12-13). When Alpha has no open channel of its own and is
+// short of one session at up to 10x fees, Delta sends just the shortfall. Delta keeps its rescue fund,
+// and never pays a transfer fee above the cap. Disclosed on flop-labs/network#3519.
+const ALPHA_SESSION_TARGET_FLOP = 0.68; // 0.502 escrow + ~0.142 fee reserve at 10x + margin
+const TOPUP_MIN_FLOP = 0.02;
+const TOPUP_MAX_FEE_FLOP = 0.1;
 const HISTORY_FILE = 'devnet_history.json';
 const KEY_FILE = 'gateway_key.json';
 
@@ -140,6 +144,44 @@ export async function recoverExpiredChannels(api, pair, history, helpers = []) {
     }
   }
   history.openChannels = stillOpen;
+}
+
+export async function topUpFromHelper(api, target, helpers, history) {
+  // Never top up while the target still has an open channel: its escrow comes back by settle or timeout.
+  const ids = [...new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId)])];
+  for (const id of ids) {
+    try {
+      const raw = await api.query.computeChannel.channels(id);
+      if (raw.isSome && raw.unwrap().state.toString() === 'Open' && raw.unwrap().agent.toString() === target.pair.address) {
+        log(`[TopUp] ${target.role} still has open channel ${id.slice(0, 12)}...; waiting for its refund before topping up.`);
+        return false;
+      }
+    } catch (err) {
+      log(`[TopUp] Channel check failed (${err.message}); skipping top-up this cycle.`);
+      return false;
+    }
+  }
+  const { freeFlop: targetFree } = await getFreeFlop(api, target.pair.address);
+  const need = Math.round((ALPHA_SESSION_TARGET_FLOP - targetFree) * 1e4) / 1e4;
+  if (need < TOPUP_MIN_FLOP) return false;
+  for (const h of helpers) {
+    const amountPlanck = BigInt(Math.round(need * 1e6)) * (10n ** 12n);
+    const tx = api.tx.balances.transferKeepAlive(target.pair.address, amountPlanck);
+    const feeFlop = Number(BigInt((await tx.paymentInfo(h.pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
+    const { freeFlop: hFree } = await getFreeFlop(api, h.pair.address);
+    const keep = EXISTENTIAL_DEPOSIT_FLOP + HELPER_RESCUE_FUND_FLOP;
+    if (feeFlop > TOPUP_MAX_FEE_FLOP) {
+      log(`[TopUp] ${target.role} is short ${need} FLOP; transfer fee ~${feeFlop} FLOP is above ${TOPUP_MAX_FEE_FLOP}. Waiting for lower fees.`);
+      continue;
+    }
+    if (hFree - feeFlop - need < keep) {
+      log(`[TopUp] ${target.role} is short ${need} FLOP; ${h.role} has ${hFree} and keeps ${keep} for rescues. Not enough to send.`);
+      continue;
+    }
+    log(`[TopUp] ${h.role} sends ${need} FLOP to ${target.role} (fee ~${feeFlop}) so it can open a session...`);
+    if (await submitAndFinalize(api, tx, h.pair, `[TopUp] ${h.role} -> ${target.role}`)) return true;
+  }
+  return false;
 }
 
 function loadHistory() {
@@ -540,6 +582,10 @@ export async function runDevnetCycle() {
       for (const item of addresses) {
         await recoverExpiredChannels(api, item.pair, history, addresses.filter(a => a.role !== item.role));
       }
+      // 1d. Delta tops Alpha up to one session's worth when Alpha is short and has no open channel.
+      const helpers = addresses.filter(a => a.helper);
+      const alphaItem = addresses.find(a => a.role === 'alpha');
+      if (helpers.length && alphaItem) await topUpFromHelper(api, alphaItem, helpers, history);
     }
 
     // 2. Verify On-Chain Agent Registrations

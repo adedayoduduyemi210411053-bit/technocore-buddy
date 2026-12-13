@@ -41,6 +41,11 @@ const SESSION_GUARD_MS = 25 * 60 * 1000;
 // Channels this agent opened that may need a permissionless computeChannel.timeout refund once expired.
 const KNOWN_OPEN_CHANNELS = ['0xd0f717a87c3dcbdf9a7081919ae62c8e0b8f4724545cd59814cde4adfd0f2483'];
 const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
+// Another fleet wallet may submit the permissionless timeout for a stuck channel: it pays only the network
+// fee, the refund goes to the channel's own agent, and no FLOP moves between our wallets. It must keep
+// enough for its own session afterwards, and it never pays a peak-time fee above the cap.
+const HELPER_KEEP_FLOP = 0.56;
+const HELPER_MAX_FEE_FLOP = 0.2;
 // Testnet fees swing with transactionPayment.nextFeeMultiplier (1x on Dec 11, 41x on Dec 12). An opening
 // fee is ~0.014 FLOP at 1x but ~0.57 at 51x, so never open a session above this multiplier.
 const MAX_FEE_MULTIPLIER = 2;
@@ -76,7 +81,7 @@ async function submitAndFinalize(api, tx, pair, label) {
 }
 
 // Refund our own expired, unsettled channels (non-delivery) with the permissionless timeout call.
-export async function recoverExpiredChannels(api, pair, history) {
+export async function recoverExpiredChannels(api, pair, history, helpers = []) {
   const ids = [...new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId)])];
   if (ids.length === 0) return;
   const head = BigInt((await api.rpc.chain.getHeader()).number.toString());
@@ -99,7 +104,17 @@ export async function recoverExpiredChannels(api, pair, history) {
       const feeFlop = Number(BigInt((await tx.paymentInfo(pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
       const { freeFlop } = await getFreeFlop(api, pair.address);
       if (freeFlop < feeFlop + EXISTENTIAL_DEPOSIT_FLOP + 0.0005) {
-        log(`[Recovery] Channel ${id.slice(0, 12)}... expired with ${escrow} FLOP escrow; timeout needs ~${feeFlop} FLOP fee, have ${freeFlop}. Waiting for funds.`);
+        let helped = false;
+        for (const h of helpers) {
+          const hFee = Number(BigInt((await tx.paymentInfo(h.pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
+          const { freeFlop: hFree } = await getFreeFlop(api, h.pair.address);
+          if (hFee <= HELPER_MAX_FEE_FLOP && hFree - hFee >= HELPER_KEEP_FLOP) {
+            log(`[Recovery] ${h.role} pays the ~${hFee} FLOP timeout fee so channel ${id.slice(0, 12)}... refunds ${escrow} FLOP to its agent (no transfer between wallets)...`);
+            helped = await submitAndFinalize(api, api.tx.computeChannel.timeout(id), h.pair, `[Recovery] timeout via ${h.role}`);
+            if (helped) break;
+          }
+        }
+        if (!helped) log(`[Recovery] Channel ${id.slice(0, 12)}... expired with ${escrow} FLOP escrow; timeout needs ~${feeFlop} FLOP fee, have ${freeFlop}. Waiting for funds.`);
         continue;
       }
       log(`[Recovery] Timing out expired channel ${id.slice(0, 12)}... to refund ${escrow} FLOP (fee ~${feeFlop})...`);
@@ -503,7 +518,9 @@ export async function runDevnetCycle() {
 
     // 1c. Refund our own expired, unsettled channels before spending anything else.
     if (TARGET_NETWORK === 'testnet') {
-      for (const item of addresses) await recoverExpiredChannels(api, item.pair, history);
+      for (const item of addresses) {
+        await recoverExpiredChannels(api, item.pair, history, addresses.filter(a => a.role !== item.role));
+      }
     }
 
     // 2. Verify On-Chain Agent Registrations

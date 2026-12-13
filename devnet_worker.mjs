@@ -28,8 +28,14 @@ const FLOPMESH_INDEXER = process.env.FLOP_INDEXER_URL || 'https://flopmesh.com';
 // A cooperative settle pays the whole escrow out, so escrow is the session's cost. The miner receives
 // 85% of it (computeChannel.inferenceFeeMinerSharePpt = 850), and the faucet refills only after
 // >= minimumRefillSpendFlop (0.425 on /chain) of miner-paid spend: escrow must be >= 0.5 FLOP.
-const MIN_REFILL_SPEND_FLOP = 0.505;
-const FEE_RESERVE_FLOP = 0.03;
+const MIN_REFILL_SPEND_FLOP = 0.502; // 85% to the miner = 0.4267 >= the faucet's 0.425 (a 0.50 channel)
+const FEE_RESERVE_FLOP = 0.03; // used when the fee multiplier can't be read
+// Opening a channel cost Alpha ~0.0142 FLOP at 1.18x (~0.012 at 1x). Keep the existential deposit plus
+// that fee scaled by the live multiplier, plus a small margin.
+const OPEN_FEE_AT_1X_FLOP = 0.013;
+const feeReserveFor = (mult) => (mult == null ? FEE_RESERVE_FLOP : EXISTENTIAL_DEPOSIT_FLOP + OPEN_FEE_AT_1X_FLOP * Math.max(1, mult) + 0.002);
+// Delta keeps this much aside when it buys its own refill-unlocking session, for paying Alpha's rescue fees.
+const HELPER_RESCUE_FUND_FLOP = 0.2;
 // Cheapest offers seen are ~0.48 minEscrow; below this a wallet cannot open any session.
 const MIN_SESSION_BALANCE_FLOP = 0.52;
 const SNIPE_WINDOW_MS = 12 * 60 * 1000;
@@ -41,12 +47,16 @@ const SESSION_GUARD_MS = 25 * 60 * 1000;
 // Channels this agent opened that may need a permissionless computeChannel.timeout refund once expired.
 const KNOWN_OPEN_CHANNELS = ['0xd0f717a87c3dcbdf9a7081919ae62c8e0b8f4724545cd59814cde4adfd0f2483'];
 const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
-// Fleet Delta is a helper-only wallet: it never opens sessions. Its only job is to submit the
-// permissionless computeChannel.timeout for Alpha's stuck channels, paying just the network fee. The
-// refund goes to Alpha, the channel's own agent, and no FLOP moves between our wallets. The helper
-// keeps the existential deposit plus a small margin and never pays a peak-time fee above the cap.
+// Fleet Delta is a helper wallet whose FLOP exists to get Alpha unstuck. It submits the permissionless
+// computeChannel.timeout for Alpha's stuck channels, paying just the network fee. The refund goes to
+// Alpha, the channel's own agent, and no FLOP moves between our wallets. The helper keeps the existential
+// deposit plus a small margin and never pays a peak-time fee above the cap.
 const HELPER_KEEP_FLOP = EXISTENTIAL_DEPOSIT_FLOP + 0.005;
 const HELPER_MAX_FEE_FLOP = 0.2;
+// The faucet refills a wallet (10 FLOP) only after >= 0.425 FLOP of settled miner-paid spend since its
+// last grant. So Delta runs one session when its reserve drops below this, to unlock the next refill, and
+// runs none while the reserve is above it.
+const HELPER_RESERVE_REFILL_BELOW_FLOP = 3;
 // Testnet fees swing with transactionPayment.nextFeeMultiplier (1x on Dec 11, 41x on Dec 12). An opening
 // fee is ~0.014 FLOP at 1x but ~0.57 at 51x, so never open a session above this multiplier.
 const MAX_FEE_MULTIPLIER = 2;
@@ -359,8 +369,10 @@ export async function fetchDirectMiners(api = null) {
 }
 
 async function executeDirectComputeSessions(api, addresses, history) {
+  let mult = null;
   try {
     const multRaw = BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString());
+    mult = Number(multRaw / (10n ** 15n)) / 1000;
     if (multRaw > MAX_FEE_MULTIPLIER_RAW) {
       log(`[DirectSession] Fee multiplier ${(Number(multRaw / (10n ** 15n)) / 1000).toFixed(2)}x is above ${MAX_FEE_MULTIPLIER}x; not opening sessions this cycle.`);
       return 0;
@@ -379,7 +391,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
   for (const item of addresses) {
     const { freeFlop } = await getFreeFlop(api, item.pair.address);
     const pickAffordable = () => miners.filter(m =>
-      !skippedMiners.has(m.miner) && escrowFor(m) + FEE_RESERVE_FLOP <= freeFlop
+      !skippedMiners.has(m.miner) && escrowFor(m) + feeReserveFor(mult) + (item.helper ? HELPER_RESCUE_FUND_FLOP : 0) <= freeFlop
     );
     let affordable = pickAffordable();
 
@@ -502,26 +514,14 @@ export async function runDevnetCycle() {
     // 1. Balance Checks & Faucet Claims
     const addresses = [
       // Wallets under common control are scored as one participant. No transfers or deals between them.
-      // Alpha is the agent that buys compute; Delta only pays refund fees for Alpha (helperOnly).
+      // Alpha is the agent that buys compute. Delta holds a reserve for rescuing Alpha (helper).
       { role: 'alpha', pair: alphaPair },
-      ...(deltaPair ? [{ role: 'delta', pair: deltaPair, helperOnly: true }] : [])
+      ...(deltaPair ? [{ role: 'delta', pair: deltaPair, helper: true }] : [])
     ];
-    const sessionWallets = addresses.filter(a => !a.helperOnly);
 
     for (const item of addresses) {
       const { freePlanck, freeFlop } = await getFreeFlop(api, item.pair.address);
       log(`[${item.role}] Balance: ${freeFlop} FLOP (${freePlanck} planck)`);
-
-      if (item.helperOnly) {
-        // A helper never spends on inference, so it can never qualify for a refill. It claims only the
-        // one-time 1 FLOP starter, which the faucet grants only while free + reserved == 0.
-        const acct = await api.query.system.account(item.pair.address);
-        if (TARGET_NETWORK === 'testnet' && acct.data.free.toBigInt() === 0n && acct.data.reserved.toBigInt() === 0n) {
-          await requestFaucet(item.pair);
-          await sleep(1500);
-        }
-        continue;
-      }
 
       if ((TARGET_NETWORK === 'testnet' && freeFlop < 8.5) || freeFlop < 3.0) {
         await requestFaucet(item.pair);
@@ -584,6 +584,14 @@ export async function runDevnetCycle() {
     // 3. Execute Direct ComputeChannel Inference Sessions (earns Testnet Retained Vouchers + unlocks 10 FLOP refills)
     let settledDirectCount = 0;
     if (TARGET_NETWORK === 'testnet') {
+      // Delta buys compute only to unlock a refill when its reserve is low; Alpha always may.
+      const sessionWallets = [];
+      for (const item of addresses) {
+        if (!item.helper) { sessionWallets.push(item); continue; }
+        const { freeFlop } = await getFreeFlop(api, item.pair.address);
+        if (freeFlop < HELPER_RESERVE_REFILL_BELOW_FLOP) sessionWallets.push(item);
+        else log(`[DirectSession] [${item.role}] Reserve ${freeFlop} FLOP is full; no session needed.`);
+      }
       settledDirectCount = await executeDirectComputeSessions(api, sessionWallets, history);
       if (settledDirectCount > 0) {
         // Re-attempt faucet immediately after settled spend in case a 10 FLOP refill just unlocked

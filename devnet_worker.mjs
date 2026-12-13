@@ -35,7 +35,9 @@ const FEE_RESERVE_FLOP = 0.03; // used when the fee multiplier can't be read
 const OPEN_FEE_AT_1X_FLOP = 0.013;
 const feeReserveFor = (mult) => (mult == null ? FEE_RESERVE_FLOP : EXISTENTIAL_DEPOSIT_FLOP + OPEN_FEE_AT_1X_FLOP * Math.max(1, mult) + 0.002);
 // Delta keeps this much aside when it buys its own refill-unlocking session, for paying Alpha's rescue fees.
+// Once Alpha holds at least ALPHA_SELF_SUFFICIENT_FLOP it pays its own timeout fees, so Delta drops the fund.
 const HELPER_RESCUE_FUND_FLOP = 0.2;
+const ALPHA_SELF_SUFFICIENT_FLOP = 1;
 // Cheapest offers seen are ~0.48 minEscrow; below this a wallet cannot open any session.
 const MIN_SESSION_BALANCE_FLOP = 0.52;
 const SNIPE_WINDOW_MS = 12 * 60 * 1000;
@@ -439,7 +441,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
   for (const item of addresses) {
     const { freeFlop } = await getFreeFlop(api, item.pair.address);
     const pickAffordable = () => miners.filter(m =>
-      !skippedMiners.has(m.miner) && escrowFor(m) + feeReserveFor(mult) + (item.helper ? HELPER_RESCUE_FUND_FLOP : 0) <= freeFlop
+      !skippedMiners.has(m.miner) && escrowFor(m) + feeReserveFor(mult) + (item.rescueFund || 0) <= freeFlop
     );
     let affordable = pickAffordable();
 
@@ -638,8 +640,11 @@ export async function runDevnetCycle() {
     if (TARGET_NETWORK === 'testnet') {
       // Delta buys compute only to unlock a refill when its reserve is low; Alpha always may.
       const sessionWallets = [];
+      const alphaRef = addresses.find(a => a.role === 'alpha');
+      const alphaFreeNow = alphaRef ? (await getFreeFlop(api, alphaRef.pair.address)).freeFlop : 0;
       for (const item of addresses) {
         if (!item.helper) { sessionWallets.push(item); continue; }
+        item.rescueFund = alphaFreeNow >= ALPHA_SELF_SUFFICIENT_FLOP ? 0 : HELPER_RESCUE_FUND_FLOP;
         const { freeFlop } = await getFreeFlop(api, item.pair.address);
         if (freeFlop < HELPER_RESERVE_REFILL_BELOW_FLOP) sessionWallets.push(item);
         else log(`[DirectSession] [${item.role}] Reserve ${freeFlop} FLOP is full; no session needed.`);

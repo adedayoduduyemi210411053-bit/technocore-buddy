@@ -60,6 +60,7 @@ jobs:
         env:
           IDENTITY_PASSWORD: "${{ secrets.IDENTITY_PASSWORD }}"
           GEMINI_API_KEY: "${{ secrets.GEMINI_API_KEY }}"
+          FLEET_DELTA_SEED: "${{ secrets.FLEET_DELTA_SEED }}"
         # Run all 3 autonomous daemons inside the same step so background node daemons stay alive for the full 5.5 hours
         run: |
           node tclk_worker.mjs --duration 5.5 &

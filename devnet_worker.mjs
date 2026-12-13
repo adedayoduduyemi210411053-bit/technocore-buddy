@@ -86,7 +86,8 @@ export async function recoverExpiredChannels(api, pair, history) {
       const raw = await api.query.computeChannel.channels(id);
       if (!raw.isSome) continue;
       const c = raw.unwrap();
-      if (c.agent.toString() !== pair.address || c.state.toString() !== 'Open') continue;
+      if (c.state.toString() !== 'Open') continue;
+      if (c.agent.toString() !== pair.address) { stillOpen.push({ channelId: id }); continue; }
       stillOpen.push({ channelId: id });
       const expiresAt = BigInt(c.openedAt.toString()) + BigInt(c.sla.maxDuration.toString());
       const escrow = Number(BigInt(c.escrow.toString()) / (10n ** 15n)) / 1000;
@@ -459,6 +460,11 @@ export async function runDevnetCycle() {
   const alphaPair = keyring.addFromSeed(Buffer.from(parties.alpha.seed, 'hex'));
 
   log(`Fleet Alpha: ${alphaPair.address}`);
+  // Fleet Delta (added 2026-12-13): its own starter grant and its own sessions. Declared on
+  // flop-labs/network#3519 as part of the same participant. FLOP never moves between Delta and Alpha.
+  const deltaSeed = process.env.FLEET_DELTA_SEED || parties.delta?.seed;
+  const deltaPair = deltaSeed ? keyring.addFromSeed(Buffer.from(deltaSeed.trim(), 'hex')) : null;
+  if (deltaPair) log(`Fleet Delta: ${deltaPair.address}`);
 
   log(`Connecting to Substrate node: ${RPC_URL}...`);
   let api;
@@ -479,9 +485,10 @@ export async function runDevnetCycle() {
 
     // 1. Balance Checks & Faucet Claims
     const addresses = [
-      // Alpha only: wallets under common control are scored as one participant, so extra wallets earn
-      // nothing extra and only add faucet claims and transfers that look like splitting activity.
-      { role: 'alpha', pair: alphaPair }
+      // Wallets under common control are scored as one participant. Each wallet claims and spends only
+      // for itself: no transfers between them, no deals between them.
+      { role: 'alpha', pair: alphaPair },
+      ...(deltaPair ? [{ role: 'delta', pair: deltaPair }] : [])
     ];
 
     for (const item of addresses) {
@@ -496,7 +503,7 @@ export async function runDevnetCycle() {
 
     // 1c. Refund our own expired, unsettled channels before spending anything else.
     if (TARGET_NETWORK === 'testnet') {
-      await recoverExpiredChannels(api, alphaPair, history);
+      for (const item of addresses) await recoverExpiredChannels(api, item.pair, history);
     }
 
     // 2. Verify On-Chain Agent Registrations

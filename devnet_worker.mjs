@@ -61,6 +61,10 @@ const HELPER_RESERVE_REFILL_BELOW_FLOP = 3;
 // fee is ~0.014 FLOP at 1x but ~0.57 at 51x, so never open a session above this multiplier.
 const MAX_FEE_MULTIPLIER = 2;
 const MAX_FEE_MULTIPLIER_RAW = BigInt(MAX_FEE_MULTIPLIER) * (10n ** 18n);
+// Delta's refill-unlocking session may open at higher fees: with 1 FLOP it can pay a ~0.13 FLOP opening
+// fee at 10x and still keep its rescue fund. Its escrow and keep-aside checks below still apply.
+const HELPER_MAX_FEE_MULTIPLIER = 10;
+const maxMultFor = (item) => (item.helper ? HELPER_MAX_FEE_MULTIPLIER : MAX_FEE_MULTIPLIER);
 const HISTORY_FILE = 'devnet_history.json';
 const KEY_FILE = 'gateway_key.json';
 
@@ -373,10 +377,12 @@ async function executeDirectComputeSessions(api, addresses, history) {
   try {
     const multRaw = BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString());
     mult = Number(multRaw / (10n ** 15n)) / 1000;
-    if (multRaw > MAX_FEE_MULTIPLIER_RAW) {
-      log(`[DirectSession] Fee multiplier ${(Number(multRaw / (10n ** 15n)) / 1000).toFixed(2)}x is above ${MAX_FEE_MULTIPLIER}x; not opening sessions this cycle.`);
-      return 0;
+    const allowed = addresses.filter(a => mult <= maxMultFor(a));
+    for (const a of addresses) {
+      if (!allowed.includes(a)) log(`[DirectSession] [${a.role}] Fee multiplier ${mult.toFixed(2)}x is above ${maxMultFor(a)}x; no session this cycle.`);
     }
+    addresses = allowed;
+    if (addresses.length === 0) return 0;
   } catch (err) {
     log(`[DirectSession] Fee multiplier read notice: ${err.message}`);
   }
@@ -438,7 +444,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
             prompt: `Provide a structured technical analysis (200-250 words) on verifiable autonomous agent inference settlement, TOPLOC metering, and cryptographic auditability across decentralized GPU networks (session timestamp ${Date.now()}).`,
             maxTokens: 256,
             maxFlop,
-            maxFeeMultiplierRaw: MAX_FEE_MULTIPLIER_RAW,
+            maxFeeMultiplierRaw: BigInt(maxMultFor(item)) * (10n ** 18n),
             via: 'offer',
             // Record the channel before submission so an abandoned session can be refunded later.
             onPrepared: async (intent) => {

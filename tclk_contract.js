@@ -12,7 +12,7 @@ const ROOM = process.argv[2] ?? "tclk-offers";
 
 console.log("=".repeat(65));
 console.log("?? TCLK AGENT CONTRACT ENGINE ??".padStart(45));
-console.log("Bilateral Deals & Open Market Sniping".padStart(46));
+console.log("Open Market Sniping (outside agents only)".padStart(48));
 console.log("=".repeat(65) + "\n");
 
 if (!existsSync("parties.json")) {
@@ -124,86 +124,16 @@ async function detectPreferredAsset() {
   return "TCLK";
 }
 
+// Only outside agents: our own DIDs never deal with each other (one participant, declared on
+// flop-labs/network#3519). The old payer->payee "bilateral" deal between our own keys was removed.
 async function runDeal() {
-  const now = Date.now();
-  const activeAsset = await detectPreferredAsset();
-  console.log(`🏛️ Venue: ${BASE}  |  Room: /r/${ROOM}  |  Asset: ${activeAsset}`);
-  console.log(`🔑 Payer DID: ${payer.did.slice(0, 24)}...`);
-  console.log(`🔑 Payee DID: ${payee.did.slice(0, 24)}...\n`);
-
-  // 1. Offer
-  const offer = makeOffer({
-    from: payer.did, role: "payer", amount: "1000", asset: activeAsset, lock: "hash",
-    rails: ["paper"], expiresMs: now + 6e5, claimByMs: now + 12e5, refundAfterMs: now + 18e5,
-    nonce: randomBytes(8).toString("hex"),
-  });
-  log(1, "OFFER", `${await post(payer, offer)} bytes | ID: ${offer.id.slice(0, 18)}...`);
-
-  // 2. Accept
-  const lock = generateHashLock();
-  const accept = makeAccept(offer, { from: payee.did, statement: lock.hash });
-  log(2, "ACCEPT", `${await post(payee, accept)} bytes | Contract: ${accept.contract.slice(0, 18)}...`);
-
-  // 3. Lock
-  const terms = { contract: accept.contract, lock: "hash", statement: lock.hash, refundAfterMs: offer.refundAfterMs };
-  const ref = await rail.lock(terms);
-  const { ns, key } = paperNote(accept.contract);
-  const lockFrame = { type: "lock", from: payer.did, contract: accept.contract, rail: "paper", ref };
-  log(3, "LOCK", `${await post(payer, lockFrame)} bytes | Record: /kv/${ns}/${key}`);
-  
-  const railVerified = await rail.verifyLock(terms, ref);
-  console.log(`           Payee Rail Verification: ${railVerified ? "✓ VERIFIED ON-CHAIN" : "✗ FAILED"}`);
-
-  // 4. Reveal
-  const reveal = { type: "reveal", from: payee.did, contract: accept.contract, secret: lock.preimage };
-  log(4, "REVEAL", `${await post(payee, reveal)} bytes | Preimage submitted`);
-  await rail.claim(ref, lock.preimage);
-
-  // 5. Receipt
-  const receipt = { type: "receipt", from: payer.did, contract: accept.contract, outcome: "claimed" };
-  log(5, "RECEIPT", `${await post(payer, receipt)} bytes | Deal Settled`);
-
-  // Fast Verification & Rejection Audit
-  console.log("\n🔍 Fast-Auditing Bilateral Contract on Live Network...");
-  const recentReq = await fetch(`${BASE}/r/${ROOM}?format=json&limit=30`);
-  const recentData = await recentReq.json();
-  
-  // Check for any rejection frames against our offer or contract
-  let rejectionDetected = null;
-  for (const m of (recentData.messages || [])) {
-    if (m.text && m.text.startsWith("tclk1 ")) {
-      try {
-        const parsed = JSON.parse(m.text.slice(6));
-        if (parsed.status === "rejected" && (parsed.offer_id === offer.id || parsed.contract === accept.contract)) {
-          rejectionDetected = parsed;
-          break;
-        }
-      } catch {}
-    }
-  }
-
-  if (rejectionDetected) {
-    console.error(`🚨 [CRITICAL ALERT] Offer was rejected by room arbiter ${rejectionDetected.arbitrated_by}: ${rejectionDetected.reason}`);
-    throw new Error(`Room arbitration rejection: ${rejectionDetected.reason}`);
-  }
-
-  const myFrames = (recentData.messages ?? [])
-    .map(m => {
-      try { return { seq: m.seq, frame: decodeFrame(m.text) }; } catch { return null; }
-    })
-    .filter(x => x && x.frame.contract === accept.contract);
-
-  console.log(`   • Frames Confirmed on Live Board: ${myFrames.length}/4`);
-  console.log(`   • Final Rail Settlement Status:   ${(await rail.read(ref))?.status ?? "claimed"}`);
-  console.log(`   • Arbiter Status:                 CLEAN (Zero Rejections)`);
-
-  // Snipe a stranger's open offer
+  console.log(`🏛️ Venue: ${BASE}  |  Room: /r/${ROOM}`);
   await snipeStrangerOffer();
-  
-  console.log("\n✨ Deal cycle finished with both bilateral settlement and external market participation!\n");
+  console.log("\n✨ Market cycle finished (stranger offers only).\n");
 }
 
 runDeal().catch(err => {
   console.error("Contract failed:", err.message);
   process.exit(1);
-});
+});
+

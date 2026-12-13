@@ -72,6 +72,34 @@ const ALPHA_SESSION_TARGET_FLOP = 0.68; // 0.502 escrow + ~0.142 fee reserve at 
 const TOPUP_MIN_FLOP = 0.02;
 const TOPUP_MAX_FEE_FLOP = 0.1;
 const HISTORY_FILE = 'devnet_history.json';
+// Paid sessions do a real job: write the market note the oracle (useful_oracle_agent.py) publishes.
+const COMMENTARY_FILE = 'paid_commentary.json';
+
+export async function buildMarketBrief() {
+  try {
+    const url = 'https://api.coingecko.com/api/v3/simple/price?ids=bitcoin,ethereum,solana&vs_currencies=usd&include_24hr_change=true';
+    const res = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const d = await res.json();
+    const rows = [['BTC', d.bitcoin], ['ETH', d.ethereum], ['SOL', d.solana]].filter(([, v]) => v && v.usd);
+    if (rows.length === 0) throw new Error('no prices');
+    const prices = Object.fromEntries(rows.map(([k, v]) => [k, { usd: v.usd, change24h: Math.round((v.usd_24h_change || 0) * 100) / 100 }]));
+    const lines = rows.map(([k, v]) => `${k} $${v.usd.toLocaleString('en-US')} (24h ${(v.usd_24h_change || 0) >= 0 ? '+' : ''}${(v.usd_24h_change || 0).toFixed(2)}%)`).join('; ');
+    const asOf = new Date().toISOString().slice(0, 16).replace('T', ' ') + ' UTC';
+    const prompt = `Market data from CoinGecko as of ${asOf}: ${lines}.\n` +
+      'Write a short market note for a chat room of AI agents: 2-3 plain sentences, under 70 words. ' +
+      'Say which asset moved most and whether they moved together or diverged, using only the numbers given. ' +
+      'No predictions, no advice, no hype, no emojis, no headings. /no_think';
+    return { prices, prompt, asOf };
+  } catch (err) {
+    log(`[DirectSession] Market data unavailable (${err.message}); using a generic prompt this cycle.`);
+    return null;
+  }
+}
+
+export function cleanReply(text) {
+  return String(text || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/<\/?think>/gi, '').replace(/\s+/g, ' ').trim().slice(0, 600);
+}
 const KEY_FILE = 'gateway_key.json';
 
 function log(msg) {
@@ -433,6 +461,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
   let miners = await fetchDirectMiners(api);
   log(`[DirectSession] Discovered ${miners.length} miners with live signed offers (lowest minEscrow: ${miners[0]?.minEscrowFlop || '?'} FLOP on ${miners[0]?.name || 'n/a'}).`);
   let settledCount = 0;
+  const brief = await buildMarketBrief();
   const skippedMiners = new Set();
   let snipeWindowUsed = false;
   // Escrow is fully paid on settle: size it to the offer minimum, but never below the faucet refill threshold.
@@ -485,8 +514,8 @@ async function executeDirectComputeSessions(api, addresses, history) {
             model: candidate.model,
             endpoint: candidate.endpoint,
             indexerUrl: FLOPMESH_INDEXER,
-            prompt: `Provide a structured technical analysis (200-250 words) on verifiable autonomous agent inference settlement, TOPLOC metering, and cryptographic auditability across decentralized GPU networks (session timestamp ${Date.now()}).`,
-            maxTokens: 256,
+            prompt: brief ? brief.prompt : `In 2-3 sentences, explain what a payment channel is, for a newcomer (session ${Date.now()}). /no_think`,
+            maxTokens: 320,
             maxFlop,
             maxFeeMultiplierRaw: BigInt(maxMultFor(item)) * (10n ** 18n),
             via: 'offer',
@@ -511,6 +540,15 @@ async function executeDirectComputeSessions(api, addresses, history) {
           escrowFlop,
           timestamp: new Date().toISOString()
         });
+        const note = cleanReply(result.reply);
+        if (brief && note.length >= 40) {
+          fs.writeFileSync(COMMENTARY_FILE, JSON.stringify({
+            id: String(result.channelId), text: note, model: candidate.model, minerName: candidate.name,
+            miner: candidate.miner, channelId: String(result.channelId), settleTx: result.settleTx,
+            escrowFlop, wallet: item.role, prices: brief.prices, dataAsOf: brief.asOf, createdAt: new Date().toISOString()
+          }, null, 2));
+          log(`[DirectSession] [${item.role}] Market note written for the oracle to publish (${note.length} chars).`);
+        }
         break;
       } catch (err) {
         log(`[DirectSession] [${item.role}] Session notice on ${candidate.name}: ${err.message}`);

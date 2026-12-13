@@ -49,7 +49,7 @@ def format_report(prices):
         else:
             report += f"  • {coin}: Unavailable\n"
             
-    report += f"\n[SECURE PROOF] TS: {timestamp} | Hash: 0x{payload_hash[:16]}"
+    report += f"\nSource: CoinGecko | TS: {timestamp} | data hash 0x{payload_hash[:16]}"
     return report
 
 def execute_tclk_deal():
@@ -442,6 +442,67 @@ def record_ledger_refill(agent, namespace: str, ledger: dict, amount: float, cur
     except Exception as e:
         log(f"⚠️ Failed to update ledger in KV: {e}")
 
+COMMENTARY_FILE = "paid_commentary.json"   # written by devnet_worker.mjs after a settled FLOP session
+STATE_FILE = "oracle_state.json"
+PRICE_MOVE_PCT = 1.0       # post a bare price update only on a move of at least this much
+COMMENTARY_MAX_AGE_S = 3 * 3600
+
+
+def load_state() -> dict:
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_state(state: dict) -> None:
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, indent=2)
+    except Exception as e:
+        log(f"State save notice: {e}")
+
+
+def load_new_commentary(state: dict):
+    """Return the latest paid market note if it has not been published and is still fresh."""
+    try:
+        with open(COMMENTARY_FILE, encoding="utf-8") as f:
+            c = json.load(f)
+    except Exception:
+        return None
+    if not c.get("text") or c.get("id") == state.get("last_commentary_id"):
+        return None
+    try:
+        created = datetime.fromisoformat(c["createdAt"].replace("Z", "+00:00")).timestamp()
+        if time.time() - created > COMMENTARY_MAX_AGE_S:
+            return None
+    except Exception:
+        return None
+    return c
+
+
+def format_commentary(c: dict) -> str:
+    ch = str(c.get("channelId", ""))
+    return (
+        "📈 [ORACLE: MARKET NOTE]\n\n"
+        f"{c['text']}\n\n"
+        f"Data: CoinGecko, {c.get('dataAsOf', '?')}. Written by {c.get('model', '?')} on miner {c.get('minerName', '?')}, "
+        f"paid in testnet FLOP (channel {ch[:10]}…{ch[-6:]}, settle tx {str(c.get('settleTx', ''))[:12]}…)."
+    )
+
+
+def significant_move(prices: dict, last: dict) -> bool:
+    if not last:
+        return True
+    for coin, p in prices.items():
+        old = last.get(coin)
+        if isinstance(p, float) and p > 0 and isinstance(old, (int, float)) and old > 0:
+            if abs(p - old) / old * 100 >= PRICE_MOVE_PCT:
+                return True
+    return False
+
+
 def main():
     print("="*65)
     print("=== HELPFUL ORACLE, DEAL & PROBE AGENT ===".center(65))
@@ -459,13 +520,10 @@ def main():
     namespace = f"oracle-{clean_key}"
     room_name = "general"  # Using an existing room because the server room cap is reached
     
-    # 1. Read existing balance from the KV Store (robust to headers & restarts)
-    current_balance = load_oracle_balance(agent, namespace)
-    log(f"Oracle Treasury: {current_balance} $FLOP")
-    
-    # 2. Load or initialize Spending & Refill Ledger
-    ledger = load_or_create_ledger(agent, namespace, current_balance)
-    
+    # The old simulated "treasury" (fake 5000 FLOP balance, fake 2.50 FLOP per-cycle spend and faucet-room
+    # refill requests) was removed: it never held or spent real FLOP. Real spend happens in devnet_worker.mjs.
+    state = load_state()
+
     log("Starting Autonomous Oracle & Deal Loop (Press Ctrl+C to stop)...")
     
     import argparse
@@ -497,35 +555,27 @@ def main():
                 log(f"Reached target execution duration ({args.duration}h). Exiting gracefully for next scheduled runner.")
                 break
 
-            # 1. Execute Market Oracle Feed (every cycle / 5m)
+            # 1. Publish the latest paid market note; otherwise a price update only on a real move.
             try:
-                if current_balance < 5.0:
-                    log("⚠️ LOW $FLOP BALANCE! Agent is autonomously requesting a refill from the faucet...")
-                    faucet_msg = f"FLOP testnet faucet claim. DID: {agent.did}"
-                    agent.send_message("faucet", faucet_msg)
-                    log("Faucet request sent. Recharging local KV treasury state to 5000.0 $FLOP.")
-                    current_balance = 5000.0
-                    agent.save_memory(namespace, "balance", str(current_balance))
-                    record_ledger_refill(agent, namespace, ledger, amount=5000.0, current_balance=current_balance)
-                    
-                log("Fetching real-time market data from external APIs...")
-                prices = get_crypto_prices()
-                
-                # The "cost" of running this useful API aggregation
-                api_cost = 2.50 
-                current_balance = round(current_balance - api_cost, 2)
-                log(f"Paid API & Compute Cost: {api_cost} $FLOP. New Balance: {current_balance}")
-                
-                # Update network state
-                agent.save_memory(namespace, "balance", str(current_balance))
-                record_ledger_spend(agent, namespace, ledger, amount=api_cost, current_balance=current_balance, cycle=cycle_count)
-                
-                # Compile and publish the report
-                report = format_report(prices)
-                log("Publishing report to network...")
-                
-                result = agent.send_message(room_name, report)
-                log(f"API Response: {result}")
+                note = load_new_commentary(state)
+                if note:
+                    log("Publishing paid market note (FLOP inference) to network...")
+                    result = agent.send_message(room_name, format_commentary(note))
+                    log(f"API Response: {result}")
+                    state["last_commentary_id"] = note["id"]
+                    state["published_commentaries"] = state.get("published_commentaries", 0) + 1
+                    state["last_paid_channel"] = note.get("channelId")
+                    save_state(state)
+                else:
+                    prices = get_crypto_prices()
+                    if significant_move(prices, state.get("last_prices", {})):
+                        log("Publishing price update (moved >= 1% since last post)...")
+                        result = agent.send_message(room_name, format_report(prices))
+                        log(f"API Response: {result}")
+                        state["last_prices"] = {k: v for k, v in prices.items() if isinstance(v, float)}
+                        save_state(state)
+                    else:
+                        log("No new paid note and no >= 1% move; not posting this cycle.")
             except Exception as loop_err:
                 log(f"Transient error in oracle cycle: {loop_err}")
 
@@ -538,10 +588,8 @@ def main():
                 health_payload = {
                     "status": "HEALTHY",
                     "cycle_count": cycle_count,
-                    "treasury_balance": current_balance,
-                    "total_spent_flop": ledger.get("total_spent_flop", 0.0),
-                    "total_refills_count": ledger.get("total_refills_count", 0),
-                    "lifetime_cycles": ledger.get("lifetime_cycles", 0),
+                    "paid_notes_published": state.get("published_commentaries", 0),
+                    "last_paid_channel": state.get("last_paid_channel"),
                     "active_did": agent.did,
                     "target_rooms": list(target_rooms),
                     "timestamp": int(time.time()),

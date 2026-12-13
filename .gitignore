@@ -7,3 +7,5 @@ __pycache__/
 *.pyc
 .env
 deal.mjs
+paid_commentary.json
+oracle_state.json

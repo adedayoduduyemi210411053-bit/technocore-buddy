@@ -41,10 +41,11 @@ const SESSION_GUARD_MS = 25 * 60 * 1000;
 // Channels this agent opened that may need a permissionless computeChannel.timeout refund once expired.
 const KNOWN_OPEN_CHANNELS = ['0xd0f717a87c3dcbdf9a7081919ae62c8e0b8f4724545cd59814cde4adfd0f2483'];
 const EXISTENTIAL_DEPOSIT_FLOP = 0.01;
-// Another fleet wallet may submit the permissionless timeout for a stuck channel: it pays only the network
-// fee, the refund goes to the channel's own agent, and no FLOP moves between our wallets. It must keep
-// enough for its own session afterwards, and it never pays a peak-time fee above the cap.
-const HELPER_KEEP_FLOP = 0.56;
+// Fleet Delta is a helper-only wallet: it never opens sessions. Its only job is to submit the
+// permissionless computeChannel.timeout for Alpha's stuck channels, paying just the network fee. The
+// refund goes to Alpha, the channel's own agent, and no FLOP moves between our wallets. The helper
+// keeps the existential deposit plus a small margin and never pays a peak-time fee above the cap.
+const HELPER_KEEP_FLOP = EXISTENTIAL_DEPOSIT_FLOP + 0.005;
 const HELPER_MAX_FEE_FLOP = 0.2;
 // Testnet fees swing with transactionPayment.nextFeeMultiplier (1x on Dec 11, 41x on Dec 12). An opening
 // fee is ~0.014 FLOP at 1x but ~0.57 at 51x, so never open a session above this multiplier.
@@ -500,15 +501,27 @@ export async function runDevnetCycle() {
 
     // 1. Balance Checks & Faucet Claims
     const addresses = [
-      // Wallets under common control are scored as one participant. Each wallet claims and spends only
-      // for itself: no transfers between them, no deals between them.
+      // Wallets under common control are scored as one participant. No transfers or deals between them.
+      // Alpha is the agent that buys compute; Delta only pays refund fees for Alpha (helperOnly).
       { role: 'alpha', pair: alphaPair },
-      ...(deltaPair ? [{ role: 'delta', pair: deltaPair }] : [])
+      ...(deltaPair ? [{ role: 'delta', pair: deltaPair, helperOnly: true }] : [])
     ];
+    const sessionWallets = addresses.filter(a => !a.helperOnly);
 
     for (const item of addresses) {
       const { freePlanck, freeFlop } = await getFreeFlop(api, item.pair.address);
       log(`[${item.role}] Balance: ${freeFlop} FLOP (${freePlanck} planck)`);
+
+      if (item.helperOnly) {
+        // A helper never spends on inference, so it can never qualify for a refill. It claims only the
+        // one-time 1 FLOP starter, which the faucet grants only while free + reserved == 0.
+        const acct = await api.query.system.account(item.pair.address);
+        if (TARGET_NETWORK === 'testnet' && acct.data.free.toBigInt() === 0n && acct.data.reserved.toBigInt() === 0n) {
+          await requestFaucet(item.pair);
+          await sleep(1500);
+        }
+        continue;
+      }
 
       if ((TARGET_NETWORK === 'testnet' && freeFlop < 8.5) || freeFlop < 3.0) {
         await requestFaucet(item.pair);
@@ -571,10 +584,10 @@ export async function runDevnetCycle() {
     // 3. Execute Direct ComputeChannel Inference Sessions (earns Testnet Retained Vouchers + unlocks 10 FLOP refills)
     let settledDirectCount = 0;
     if (TARGET_NETWORK === 'testnet') {
-      settledDirectCount = await executeDirectComputeSessions(api, addresses, history);
+      settledDirectCount = await executeDirectComputeSessions(api, sessionWallets, history);
       if (settledDirectCount > 0) {
         // Re-attempt faucet immediately after settled spend in case a 10 FLOP refill just unlocked
-        for (const item of addresses) {
+        for (const item of sessionWallets) {
           const { freeFlop } = await getFreeFlop(api, item.pair.address);
           if (freeFlop < 5.0) {
             await requestFaucet(item.pair);

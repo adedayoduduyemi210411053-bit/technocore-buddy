@@ -71,6 +71,11 @@ const maxMultFor = (_item) => SESSION_MAX_FEE_MULTIPLIER;
 const ALPHA_SESSION_TARGET_FLOP = 0.68; // 0.502 escrow + ~0.142 fee reserve at 10x + margin
 const TOPUP_MIN_FLOP = 0.02;
 const TOPUP_MAX_FEE_FLOP = 0.1;
+// User decision (2026-12-14): once Delta holds a refill (>= 8 FLOP), it tops Alpha up to 5 FLOP so Alpha can
+// keep running sessions. Delta only reaches 8 again after its next refill, so this is one top-up per refill.
+const HELPER_BIG_TOPUP_AT_FLOP = 8;
+const ALPHA_BIG_TOPUP_TARGET_FLOP = 5;
+const BIG_TOPUP_MAX_FEE_FLOP = 0.3;
 const HISTORY_FILE = 'devnet_history.json';
 // Paid sessions do a real job: write the market note the oracle (useful_oracle_agent.py) publishes.
 const COMMENTARY_FILE = 'paid_commentary.json';
@@ -192,16 +197,20 @@ export async function topUpFromHelper(api, target, helpers, history) {
     }
   }
   const { freeFlop: targetFree } = await getFreeFlop(api, target.pair.address);
-  const need = Math.round((ALPHA_SESSION_TARGET_FLOP - targetFree) * 1e4) / 1e4;
-  if (need < TOPUP_MIN_FLOP) return false;
   for (const h of helpers) {
+    const { freeFlop: hFree } = await getFreeFlop(api, h.pair.address);
+    // A helper holding a fresh refill (>= 8 FLOP) tops Alpha up to 5 FLOP; otherwise to one session's worth.
+    const big = hFree >= HELPER_BIG_TOPUP_AT_FLOP;
+    const goal = big ? ALPHA_BIG_TOPUP_TARGET_FLOP : ALPHA_SESSION_TARGET_FLOP;
+    const feeCap = big ? BIG_TOPUP_MAX_FEE_FLOP : TOPUP_MAX_FEE_FLOP;
+    const need = Math.round((goal - targetFree) * 1e4) / 1e4;
+    if (need < TOPUP_MIN_FLOP) continue;
     const amountPlanck = BigInt(Math.round(need * 1e6)) * (10n ** 12n);
     const tx = api.tx.balances.transferKeepAlive(target.pair.address, amountPlanck);
     const feeFlop = Number(BigInt((await tx.paymentInfo(h.pair)).partialFee.toString()) / (10n ** 15n)) / 1000;
-    const { freeFlop: hFree } = await getFreeFlop(api, h.pair.address);
     const keep = EXISTENTIAL_DEPOSIT_FLOP + HELPER_RESCUE_FUND_FLOP;
-    if (feeFlop > TOPUP_MAX_FEE_FLOP) {
-      log(`[TopUp] ${target.role} is short ${need} FLOP; transfer fee ~${feeFlop} FLOP is above ${TOPUP_MAX_FEE_FLOP}. Waiting for lower fees.`);
+    if (feeFlop > feeCap) {
+      log(`[TopUp] ${target.role} is short ${need} FLOP; transfer fee ~${feeFlop} FLOP is above ${feeCap}. Waiting for lower fees.`);
       continue;
     }
     if (hFree - feeFlop - need < keep) {

@@ -16,6 +16,7 @@ import { u8aWrapBytes } from '@polkadot/util';
 import { connectFlopApi, runDirectSession, claimTestnetAgentFunds } from '@flop-labs/sdk';
 import fs from 'fs';
 import path from 'path';
+import { FleetAlerts } from './alerts.mjs';
 
 const TESTNET_LAUNCH_TIMESTAMP = 1795503600000; // Tuesday, Nov 24, 2026 at 07:00:00 UTC
 const TESTNET_GENESIS = '0x918abd58fb16306b30ef3886514cfaebffecb4de43e82b6f8ec4795c43cfd800';
@@ -110,6 +111,33 @@ const KEY_FILE = 'gateway_key.json';
 function log(msg) {
   const ts = new Date().toISOString();
   console.log(`[${ts}] [DevnetWorker] ${msg}`);
+}
+
+// Comments on one GitHub issue when something real happens. Does nothing without a token (local runs).
+const alerts = new FleetAlerts({ token: process.env.ALERTS_TOKEN, repo: process.env.GITHUB_REPOSITORY, log });
+
+export async function readChannelStates(api, history) {
+  const ids = [...new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId)])];
+  const out = {};
+  for (const id of ids) {
+    const raw = await api.query.computeChannel.channels(id);
+    if (!raw.isSome) { out[id] = { state: 'gone', escrow: 0 }; continue; }
+    const c = raw.unwrap();
+    out[id] = { state: c.state.toString(), escrow: Number(BigInt(c.escrow.toString()) / (10n ** 15n)) / 1000 };
+  }
+  return out;
+}
+
+export async function readFreeBalances(api, addresses) {
+  const free = {};
+  for (const item of addresses) free[item.role] = (await getFreeFlop(api, item.pair.address)).freeFlop;
+  return free;
+}
+
+// An alert problem must never stop a rescue or a session.
+async function alertStep(fn) {
+  if (!alerts.enabled) return;
+  try { await fn(); } catch (err) { log(`[Alerts] Skipped: ${err.message}`); }
 }
 
 async function sleep(ms) {
@@ -549,6 +577,9 @@ async function executeDirectComputeSessions(api, addresses, history) {
           escrowFlop,
           timestamp: new Date().toISOString()
         });
+        await alertStep(() => alerts.sessionSettled({
+          role: item.role, model: candidate.model, minerName: candidate.name, escrowFlop, channelId: result.channelId, settleTx: result.settleTx
+        }));
         const note = cleanReply(result.reply);
         if (brief && note.length >= 40) {
           fs.writeFileSync(COMMENTARY_FILE, JSON.stringify({
@@ -586,7 +617,7 @@ export async function runDevnetCycle() {
 
   log(`Fleet Alpha: ${alphaPair.address}`);
   // Fleet Delta (added 2026-12-13): its own starter grant and its own sessions. Declared on
-  // flop-labs/network#3519 as part of the same participant. FLOP never moves between Delta and Alpha.
+  // flop-labs/network#3519 as part of the same participant, as are its top-ups to Alpha.
   const deltaSeed = process.env.FLEET_DELTA_SEED || parties.delta?.seed;
   const deltaPair = deltaSeed ? keyring.addFromSeed(Buffer.from(deltaSeed.trim(), 'hex')) : null;
   if (deltaPair) log(`Fleet Delta: ${deltaPair.address}`);
@@ -610,18 +641,24 @@ export async function runDevnetCycle() {
 
     // 1. Balance Checks & Faucet Claims
     const addresses = [
-      // Wallets under common control are scored as one participant. No transfers or deals between them.
-      // Alpha is the agent that buys compute. Delta holds a reserve for rescuing Alpha (helper).
+      // Wallets under common control are scored as one participant. No deals between them.
+      // Alpha is the agent that buys compute. Delta is its helper: it rescues Alpha and tops it up.
       { role: 'alpha', pair: alphaPair },
       ...(deltaPair ? [{ role: 'delta', pair: deltaPair, helper: true }] : [])
     ];
+
+    await alertStep(async () => {
+      const mult = Number(BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString()) / (10n ** 15n)) / 1000;
+      await alerts.cycleStart({ mult, free: await readFreeBalances(api, addresses) });
+    });
 
     for (const item of addresses) {
       const { freePlanck, freeFlop } = await getFreeFlop(api, item.pair.address);
       log(`[${item.role}] Balance: ${freeFlop} FLOP (${freePlanck} planck)`);
 
       if ((TARGET_NETWORK === 'testnet' && freeFlop < 8.5) || freeFlop < 3.0) {
-        await requestFaucet(item.pair);
+        const grant = await requestFaucet(item.pair);
+        if (grant) await alertStep(() => alerts.grantReceived({ role: item.role, amount: grant.amount, txHash: grant.txHash }));
         await sleep(1500);
       }
     }
@@ -631,6 +668,10 @@ export async function runDevnetCycle() {
       for (const item of addresses) {
         await recoverExpiredChannels(api, item.pair, history, addresses.filter(a => a.role !== item.role));
       }
+      await alertStep(async () => {
+        const alphaFree = (await getFreeFlop(api, alphaPair.address)).freeFlop;
+        await alerts.channelsChecked({ channels: await readChannelStates(api, history), alphaFree });
+      });
       // 1d. Delta tops Alpha up to one session's worth when Alpha is short and has no open channel.
       const helpers = addresses.filter(a => a.helper);
       const alphaItem = addresses.find(a => a.role === 'alpha');
@@ -702,7 +743,8 @@ export async function runDevnetCycle() {
         for (const item of sessionWallets) {
           const { freeFlop } = await getFreeFlop(api, item.pair.address);
           if (freeFlop < 5.0) {
-            await requestFaucet(item.pair);
+            const grant = await requestFaucet(item.pair);
+            if (grant) await alertStep(() => alerts.grantReceived({ role: item.role, amount: grant.amount, txHash: grant.txHash }));
             await sleep(1500);
           }
         }
@@ -767,6 +809,8 @@ export async function runDevnetCycle() {
         log(`Task report notice: ${err.message}`);
       }
     }
+
+    await alertStep(async () => alerts.balances(await readFreeBalances(api, addresses)));
 
     // 6. Save State
     history.lastRun = new Date().toISOString();

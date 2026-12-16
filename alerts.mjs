@@ -1,5 +1,6 @@
 /**
  * Fleet alerts: posts to one GitHub issue when something real happens on testnet, so GitHub emails the owner.
+ * The same issue remembers open channels, so a restarted runner can still refund a session it abandoned.
  *
  * Alerts: fees fall below 14x, a stuck channel closes, a paid session settles, a faucet grant arrives.
  *
@@ -12,6 +13,8 @@ export const FEE_ALERT_BELOW = 14; // below ~14.8x Delta can pay Alpha's timeout
 export const FEE_REARM_ABOVE = 20; // fees must climb back above this before another low-fee alert
 const LATE_GRANT_MIN_RISE_FLOP = 8; // a refill is 10 FLOP; the largest Delta -> Alpha top-up is 5
 const GRANT_DEDUPE_MS = 60 * 60 * 1000;
+const NEVER_OPENED_MS = 60 * 60 * 1000;
+const CHANNEL_ID_RE = /^0x[0-9a-f]{64}$/i;
 const ISSUE_TITLE = 'Fleet alerts';
 const STATE_RE = /<!-- fleet-state:([\s\S]*?) -->/;
 const BOT_LOGIN = 'github-actions[bot]';
@@ -34,21 +37,29 @@ export function feeEvents(state, mult) {
   return [`**Fees dropped to ${mult.toFixed(1)}x** (alert level: ${FEE_ALERT_BELOW}x).\n\nThe runner is trying the next steps on its own: rescuing Alpha's stuck channel if it is still open, and opening sessions once fees are at 10x or lower.`];
 }
 
-// channels: { id: { state, escrow } } as read from the chain; alphaFree: Alpha's free balance now.
-export function channelEvents(state, channels, alphaFree) {
+// channels: { id: { state, escrow, role } } as read from the chain; free: each wallet's free balance now.
+// state.channels holds every channel that may still lock our FLOP: { role, escrow, at, seen }.
+export function channelEvents(state, channels, free, now = Date.now()) {
   const out = [];
-  for (const [id, now] of Object.entries(channels)) {
+  for (const [id, live] of Object.entries(channels)) {
     const before = state.channels[id];
-    if (now.state === 'Open') {
-      state.channels[id] = { escrow: now.escrow };
-    } else if (before && (now.state === 'Closed' || now.state === 'gone')) {
+    if (live.state === 'Open') {
+      if (live.role) state.channels[id] = { role: live.role, escrow: live.escrow, seen: true };
+    } else if (before && (live.state === 'Closed' || live.state === 'gone')) {
+      if (live.state === 'gone' && before.seen === false) {
+        // Saved just before submission and never seen on chain: the opening failed, so nothing is locked.
+        if (now - (before.at || 0) > NEVER_OPENED_MS) delete state.channels[id];
+        continue;
+      }
       delete state.channels[id];
-      const was = state.free.alpha;
-      const balance = was == null ? `Alpha's free balance is now ${flop(alphaFree)}.` : `Alpha's free balance: ${flop(was)} -> ${flop(alphaFree)}.`;
-      const back = was != null && alphaFree - was >= before.escrow * 0.8;
+      const role = before.role || 'alpha';
+      const was = state.free[role];
+      const is = free[role];
+      const balance = `${cap(role)}'s free balance${was == null ? ' is now ' : `: ${flop(was)} -> `}${flop(is)}.`;
+      const back = was != null && is - was >= before.escrow * 0.8;
       out.push(back
-        ? `**Alpha's FLOP came back.** Channel ${safe(id.slice(0, 12))} closed and its ${flop(before.escrow)} was refunded.\n\n${balance}`
-        : `**Alpha's channel ${safe(id.slice(0, 12))} closed**, but its ${flop(before.escrow)} does not show as a refund yet. Worth a check.\n\n${balance}`);
+        ? `**${cap(role)}'s FLOP came back.** Channel ${safe(id.slice(0, 12))} closed and its ${flop(before.escrow)} was refunded.\n\n${balance}`
+        : `**${cap(role)}'s channel ${safe(id.slice(0, 12))} closed without a visible refund** of its ${flop(before.escrow)}. The session may have been settled and paid instead. Worth a check.\n\n${balance}`);
     }
   }
   return out;
@@ -77,7 +88,7 @@ export function parseState(body) {
 
 export function renderBody(state, owner) {
   return `@${owner} The testnet runner comments here when something real happens:\n\n` +
-    `- fees drop below ${FEE_ALERT_BELOW}x\n- Alpha's stuck FLOP comes back\n- a paid session finishes\n- a faucet grant arrives\n\n` +
+    `- fees drop below ${FEE_ALERT_BELOW}x\n- stuck FLOP comes back\n- a paid session finishes\n- a faucet grant arrives\n\n` +
     'It stays quiet otherwise. To stop the emails, unsubscribe from this issue.\n\n' +
     `<!-- fleet-state:${JSON.stringify(state)} -->`;
 }
@@ -92,6 +103,7 @@ export class FleetAlerts {
     this.fetch = fetchImpl;
     this.state = null;
     this.pending = []; // raised before the saved state could be loaded
+    this.unsavedChannels = {}; // opened before the saved state could be loaded
     this.issue = null;
     this.savedJson = null;
   }
@@ -130,6 +142,8 @@ export class FleetAlerts {
         this.state = fresh;
         this.log(`Opened issue ${this.repo}#${made.number}.`);
       }
+      Object.assign(this.state.channels, this.unsavedChannels);
+      this.unsavedChannels = {};
       return true;
     } catch (err) {
       this.log(`Not available this time (${err.message}); will retry.`);
@@ -174,10 +188,23 @@ export class FleetAlerts {
     await this.raise(events);
   }
 
-  // After recovery and before any top-up, so Alpha's balance change is the refund itself.
-  async channelsChecked({ channels, alphaFree }) {
+  // Saved before the opening transaction is sent, so a runner killed mid-session leaves a record behind.
+  // Only public facts are stored: never the session intent, which holds a private key.
+  async channelOpening({ channelId, role, escrow }) {
+    const entry = { role, escrow, at: Date.now(), seen: false };
+    if (!(await this.ready())) { this.unsavedChannels[channelId] = entry; return; }
+    this.state.channels[channelId] = entry;
+    await this.save();
+  }
+
+  trackedChannelIds() {
+    return Object.keys({ ...this.state?.channels, ...this.unsavedChannels }).filter(id => CHANNEL_ID_RE.test(id));
+  }
+
+  // After recovery and before any top-up, so a wallet's balance change is the refund itself.
+  async channelsChecked({ channels, free }) {
     if (!(await this.ready())) return;
-    await this.raise(channelEvents(this.state, channels, alphaFree));
+    await this.raise(channelEvents(this.state, channels, free));
   }
 
   async balances(free) {
@@ -188,6 +215,9 @@ export class FleetAlerts {
 
   async sessionSettled({ role, model, minerName, escrowFlop, channelId, settleTx }) {
     if (!this.enabled) return;
+    await this.ready();
+    delete this.unsavedChannels[channelId];
+    if (this.state) delete this.state.channels[channelId];
     await this.raise([`**${cap(role)} finished a paid session.** It spent ${flop(escrowFlop)} on ${safe(model)} (miner ${safe(minerName)}).\n\nChannel ${safe(channelId)}, settle tx ${safe(settleTx)}. The runner now asks the faucet for a refill.`]);
   }
 

@@ -116,14 +116,17 @@ function log(msg) {
 // Comments on one GitHub issue when something real happens. Does nothing without a token (local runs).
 const alerts = new FleetAlerts({ token: process.env.ALERTS_TOKEN, repo: process.env.GITHUB_REPOSITORY, log });
 
-export async function readChannelStates(api, history) {
-  const ids = [...new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId)])];
+export async function readChannelStates(api, ids, addresses) {
   const out = {};
   for (const id of ids) {
     const raw = await api.query.computeChannel.channels(id);
     if (!raw.isSome) { out[id] = { state: 'gone', escrow: 0 }; continue; }
     const c = raw.unwrap();
-    out[id] = { state: c.state.toString(), escrow: Number(BigInt(c.escrow.toString()) / (10n ** 15n)) / 1000 };
+    out[id] = {
+      state: c.state.toString(),
+      escrow: Number(BigInt(c.escrow.toString()) / (10n ** 15n)) / 1000,
+      role: addresses.find(a => a.pair.address === c.agent.toString())?.role
+    };
   }
   return out;
 }
@@ -132,6 +135,15 @@ export async function readFreeBalances(api, addresses) {
   const free = {};
   for (const item of addresses) free[item.role] = (await getFreeFlop(api, item.pair.address)).freeFlop;
   return free;
+}
+
+// Each run starts from a fresh checkout, so channels opened by an earlier run come back from the alerts issue.
+export function restoreOpenChannels(history, trackedIds) {
+  const known = new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId)]);
+  const restored = trackedIds.filter(id => !known.has(id));
+  if (restored.length === 0) return;
+  history.openChannels = [...(history.openChannels || []), ...restored.map(channelId => ({ channelId }))];
+  log(`[Recovery] Watching ${restored.length} channel(s) saved earlier: ${restored.map(id => id.slice(0, 12)).join(', ')}.`);
 }
 
 // An alert problem must never stop a rescue or a session.
@@ -561,6 +573,11 @@ async function executeDirectComputeSessions(api, addresses, history) {
               opened = true;
               history.openChannels = [...(history.openChannels || []), { channelId: intent.channelId, miner: candidate.miner, escrow: intent.escrow, at: new Date().toISOString() }];
               saveHistory(history);
+              // Give the save a few seconds, but don't lose a short-lived offer to a slow GitHub; it retries later.
+              await Promise.race([
+                alertStep(() => alerts.channelOpening({ channelId: intent.channelId, role: item.role, escrow: escrowFlop })),
+                sleep(8000)
+              ]);
               log(`[DirectSession] [${item.role}] Channel ${intent.channelId.slice(0, 12)}... prepared (escrow ${escrowFlop.toFixed(3)} FLOP).`);
             }
           }),
@@ -647,6 +664,8 @@ export async function runDevnetCycle() {
       ...(deltaPair ? [{ role: 'delta', pair: deltaPair, helper: true }] : [])
     ];
 
+    await alertStep(() => alerts.ready());
+    restoreOpenChannels(history, alerts.trackedChannelIds());
     await alertStep(async () => {
       const mult = Number(BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString()) / (10n ** 15n)) / 1000;
       await alerts.cycleStart({ mult, free: await readFreeBalances(api, addresses) });
@@ -669,8 +688,8 @@ export async function runDevnetCycle() {
         await recoverExpiredChannels(api, item.pair, history, addresses.filter(a => a.role !== item.role));
       }
       await alertStep(async () => {
-        const alphaFree = (await getFreeFlop(api, alphaPair.address)).freeFlop;
-        await alerts.channelsChecked({ channels: await readChannelStates(api, history), alphaFree });
+        const ids = [...new Set([...KNOWN_OPEN_CHANNELS, ...(history.openChannels || []).map(c => c.channelId), ...alerts.trackedChannelIds()])];
+        await alerts.channelsChecked({ channels: await readChannelStates(api, ids, addresses), free: await readFreeBalances(api, addresses) });
       });
       // 1d. Delta tops Alpha up to one session's worth when Alpha is short and has no open channel.
       const helpers = addresses.filter(a => a.helper);

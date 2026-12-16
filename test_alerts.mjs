@@ -1,9 +1,11 @@
 // Offline tests for alerts.mjs, using a fake GitHub. Run: node --test test_alerts.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { FleetAlerts, parseState } from './alerts.mjs';
+import { FleetAlerts, channelEvents, emptyState, parseState } from './alerts.mjs';
+import { restoreOpenChannels } from './devnet_worker.mjs';
 
-const CH = '0xd0f717a87c3dcbdf';
+const CH = '0x' + 'd0'.repeat(32);
+const HOUR = 60 * 60 * 1000;
 
 function fakeGitHub() {
   const gh = { issues: [], comments: [], down: false, failComments: false };
@@ -44,7 +46,7 @@ test('high fees and no change stay quiet, across restarts, with one issue', asyn
   for (let i = 0; i < 3; i++) {
     const a = run(gh);
     await a.cycleStart({ mult: 95, free: stuck });
-    await a.channelsChecked({ channels: { [CH]: { state: 'Open', escrow: 0.505 } }, alphaFree: 0.0256 });
+    await a.channelsChecked({ channels: { [CH]: { state: 'Open', escrow: 0.505, role: 'alpha' } }, free: stuck });
     await a.balances(stuck);
   }
   assert.equal(gh.issues.length, 1);
@@ -63,10 +65,10 @@ test('reports the refund once', async () => {
   const gh = fakeGitHub();
   let a = run(gh);
   await a.cycleStart({ mult: 95, free: stuck });
-  await a.channelsChecked({ channels: { [CH]: { state: 'Open', escrow: 0.505 } }, alphaFree: 0.0256 });
+  await a.channelsChecked({ channels: { [CH]: { state: 'Open', escrow: 0.505, role: 'alpha' } }, free: stuck });
   for (let i = 0; i < 2; i++) {
     a = run(gh);
-    await a.channelsChecked({ channels: { [CH]: { state: 'Closed', escrow: 0.505 } }, alphaFree: 0.5306 });
+    await a.channelsChecked({ channels: { [CH]: { state: 'Closed', escrow: 0.505 } }, free: { alpha: 0.5306, delta: 0.8 } });
   }
   assert.equal(gh.comments.length, 1);
   assert.match(gh.comments[0], /Alpha's FLOP came back[\s\S]*0\.0256 FLOP -> 0\.5306 FLOP/);
@@ -76,10 +78,10 @@ test('does not claim a refund when the balance did not rise', async () => {
   const gh = fakeGitHub();
   const a = run(gh);
   await a.cycleStart({ mult: 95, free: stuck });
-  await a.channelsChecked({ channels: { [CH]: { state: 'Open', escrow: 0.505 } }, alphaFree: 0.0256 });
-  await a.channelsChecked({ channels: { [CH]: { state: 'Settling', escrow: 0.505 } }, alphaFree: 0.0256 });
+  await a.channelsChecked({ channels: { [CH]: { state: 'Open', escrow: 0.505, role: 'alpha' } }, free: stuck });
+  await a.channelsChecked({ channels: { [CH]: { state: 'Settling', escrow: 0.505 } }, free: stuck });
   assert.equal(gh.comments.length, 0);
-  await a.channelsChecked({ channels: { [CH]: { state: 'gone', escrow: 0 } }, alphaFree: 0.0256 });
+  await a.channelsChecked({ channels: { [CH]: { state: 'gone', escrow: 0 } }, free: stuck });
   assert.equal(gh.comments.length, 1);
   assert.doesNotMatch(gh.comments[0], /came back/);
 });
@@ -128,4 +130,66 @@ test('ignores a look-alike issue opened by someone else', async () => {
   gh.issues.push({ number: 1, title: 'Fleet alerts', body: '', user: { login: 'stranger' } });
   await run(gh).cycleStart({ mult: 9, free: stuck });
   assert.equal(gh.issues.length, 2);
+});
+
+test('a channel opened by a killed run is remembered, watched and reported by the next run', async () => {
+  const gh = fakeGitHub();
+  await run(gh).channelOpening({ channelId: CH, role: 'delta', escrow: 0.502 }); // runner dies here
+  const next = run(gh);
+  await next.ready();
+  const history = {};
+  restoreOpenChannels(history, next.trackedChannelIds());
+  assert.deepEqual(history.openChannels, [{ channelId: CH }]);
+  restoreOpenChannels(history, next.trackedChannelIds());
+  assert.equal(history.openChannels.length, 1);
+  await next.channelsChecked({ channels: { [CH]: { state: 'Open', escrow: 0.502, role: 'delta' } }, free: { alpha: 0.5, delta: 0.3 } });
+  await next.balances({ alpha: 0.5, delta: 0.3 });
+  await run(gh).channelsChecked({ channels: { [CH]: { state: 'Closed', escrow: 0.502, role: 'delta' } }, free: { alpha: 0.5, delta: 0.8 } });
+  assert.equal(gh.comments.length, 1);
+  assert.match(gh.comments[0], /Delta's FLOP came back/);
+  const last = run(gh);
+  await last.ready();
+  assert.deepEqual(last.trackedChannelIds(), []);
+});
+
+test('a settled session is forgotten and only announced as finished', async () => {
+  const gh = fakeGitHub();
+  const a = run(gh);
+  await a.channelOpening({ channelId: CH, role: 'delta', escrow: 0.502 });
+  await a.sessionSettled({ role: 'delta', model: 'm', minerName: 'n', escrowFlop: 0.502, channelId: CH, settleTx: '0x1' });
+  await run(gh).channelsChecked({ channels: { [CH]: { state: 'Closed', escrow: 0, role: 'delta' } }, free: stuck });
+  assert.equal(gh.comments.length, 1);
+  assert.match(gh.comments[0], /finished a paid session/);
+});
+
+test('an opening that never reached the chain is dropped quietly after an hour', () => {
+  const state = emptyState();
+  state.channels[CH] = { role: 'delta', escrow: 0.502, at: 0, seen: false };
+  const gone = { [CH]: { state: 'gone', escrow: 0 } };
+  assert.deepEqual(channelEvents(state, gone, stuck, HOUR / 2), []);
+  assert.ok(state.channels[CH]);
+  assert.deepEqual(channelEvents(state, gone, stuck, HOUR * 2), []);
+  assert.equal(state.channels[CH], undefined);
+});
+
+test('a channel opened while GitHub is down is saved once it is back', async () => {
+  const gh = fakeGitHub();
+  const a = run(gh);
+  gh.down = true;
+  await a.channelOpening({ channelId: CH, role: 'delta', escrow: 0.502 });
+  assert.deepEqual(a.trackedChannelIds(), [CH]);
+  gh.down = false;
+  await a.balances(stuck);
+  assert.ok(parseState(gh.issues[0].body).channels[CH]);
+});
+
+test('state saved by the previous version still works, and bad IDs are ignored', async () => {
+  const gh = fakeGitHub();
+  const old = { feeLow: false, channels: { [CH]: { escrow: 0.505 }, junk: { escrow: 1 } }, free: stuck, grantAt: {}, outbox: [] };
+  gh.issues.push({ number: 1, title: 'Fleet alerts', body: `<!-- fleet-state:${JSON.stringify(old)} -->`, user: { login: 'github-actions[bot]' } });
+  const a = run(gh);
+  await a.ready();
+  assert.deepEqual(a.trackedChannelIds(), [CH]);
+  await a.channelsChecked({ channels: { [CH]: { state: 'Closed', escrow: 0.505, role: 'alpha' } }, free: { alpha: 0.5306, delta: 0.8 } });
+  assert.match(gh.comments[0], /Alpha's FLOP came back/);
 });

@@ -12,7 +12,8 @@
 
 import { ApiPromise, WsProvider } from '@polkadot/api';
 import { Keyring } from '@polkadot/keyring';
-import { u8aWrapBytes } from '@polkadot/util';
+import { u8aWrapBytes, u8aConcat, u8aToHex, hexToU8a } from '@polkadot/util';
+import { blake2AsU8a, decodeAddress } from '@polkadot/util-crypto';
 import { connectFlopApi, runDirectSession, claimTestnetAgentFunds } from '@flop-labs/sdk';
 import fs from 'fs';
 import path from 'path';
@@ -172,6 +173,18 @@ async function submitAndFinalize(api, tx, pair, label) {
       }
     }).catch((err) => { clearTimeout(guard); log(`${label}: submission failed: ${err.message}`); resolve(false); });
   });
+}
+
+// The channel ID of an offer-based open, fixed before submission: blake2_256 over the domain, version 1, genesis, agent,
+// miner and the offer nonce (u64 LE). Same as the SDK's channelIdV1, which the package does not export; checked
+// against channel 0xd0f717a8... on 2026-12-17.
+export function offerChannelId(genesisHash, agent, miner, nonce) {
+  const le = new Uint8Array(8);
+  let v = BigInt(nonce);
+  for (let i = 0; i < 8; i++) { le[i] = Number(v & 0xffn); v >>= 8n; }
+  const input = u8aConcat(new TextEncoder().encode('FLOP/COMPUTE_CHANNEL/ID'), new Uint8Array([1]),
+    hexToU8a(genesisHash), decodeAddress(agent), decodeAddress(miner), le);
+  return u8aToHex(blake2AsU8a(input, 256));
 }
 
 // Refund our own expired, unsettled channels (non-delivery) with the permissionless timeout call.
@@ -525,7 +538,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
 
     // Cheap offers appear briefly and are taken within minutes. A wallet that could afford the cheapest
     // offers ever seen watches the listing for a while (once per cycle) instead of waiting 15 minutes.
-    if (affordable.length === 0 && !snipeWindowUsed && freeFlop >= MIN_SESSION_BALANCE_FLOP) {
+    if (affordable.length === 0 && !snipeWindowUsed && freeFlop - (item.rescueFund || 0) >= MIN_SESSION_BALANCE_FLOP) {
       snipeWindowUsed = true;
       const until = Date.now() + SNIPE_WINDOW_MS;
       log(`[DirectSession] [${item.role}] Watching offers for up to ${SNIPE_WINDOW_MS / 60000} min for one within ${freeFlop.toFixed(3)} FLOP...`);
@@ -568,11 +581,17 @@ async function executeDirectComputeSessions(api, addresses, history) {
             maxFlop,
             maxFeeMultiplierRaw: BigInt(maxMultFor(item)) * (10n ** 18n),
             via: 'offer',
-            // Record the channel before submission so an abandoned session can be refunded later.
-            onPrepared: async (intent) => {
+            // Record the channel before submission so an abandoned session can be refunded later. The SDK's onPrepared
+            // hook only works with via=force (it throws "durable direct sessions require via=force" otherwise), and
+            // force-opens wait for a miner ack. An offer open's ID is known from the offer, and beforeOpen runs right
+            // before submission, so derive it there.
+            beforeOpen: async (_method, args) => {
+              const offer = args[0];
+              const channelId = offerChannelId(api.genesisHash.toHex(), item.pair.address, candidate.miner, offer.nonce.toString());
               opened = true;
-              history.openChannels = [...(history.openChannels || []), { channelId: intent.channelId, miner: candidate.miner, escrow: intent.escrow, at: new Date().toISOString() }];
+              history.openChannels = [...(history.openChannels || []), { channelId, miner: candidate.miner, escrow: maxFlop.toString(), at: new Date().toISOString() }];
               saveHistory(history);
+              const intent = { channelId };
               // Give the save a few seconds, but don't lose a short-lived offer to a slow GitHub; it retries later.
               await Promise.race([
                 alertStep(() => alerts.channelOpening({ channelId: intent.channelId, role: item.role, escrow: escrowFlop })),

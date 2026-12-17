@@ -14,7 +14,7 @@ import { ApiPromise, WsProvider } from '@polkadot/api';
 import { Keyring } from '@polkadot/keyring';
 import { u8aWrapBytes, u8aConcat, u8aToHex, hexToU8a } from '@polkadot/util';
 import { blake2AsU8a, decodeAddress } from '@polkadot/util-crypto';
-import { connectFlopApi, runDirectSession, claimTestnetAgentFunds } from '@flop-labs/sdk';
+import { connectFlopApi, runDirectSession, claimTestnetAgentFunds, FinalizedTransactionError } from '@flop-labs/sdk';
 import fs from 'fs';
 import path from 'path';
 import { FleetAlerts } from './alerts.mjs';
@@ -65,6 +65,11 @@ const HELPER_RESERVE_REFILL_BELOW_FLOP = 3;
 // fee is ~0.014 FLOP at 1x but ~0.57 at 51x. Sessions open at up to 10x (~0.13 FLOP opening fee);
 // the escrow and keep-aside checks still apply.
 const SESSION_MAX_FEE_MULTIPLIER = 10;
+// Low-fee windows can be short. While fees are near the session gate, check every 5 minutes instead of 15.
+const FAST_CHECK_BELOW_MULT = 15;
+const FAST_CHECK_MINUTES = 5;
+// A miner with no fresh offer refuses before anything is submitted, at no cost, so try more of them.
+const MAX_MINERS_PER_WALLET = 10;
 const maxMultFor = (_item) => SESSION_MAX_FEE_MULTIPLIER;
 
 // Delta -> Alpha top-up (user decision, 2026-12-13). When Alpha has no open channel of its own and is
@@ -560,7 +565,8 @@ async function executeDirectComputeSessions(api, addresses, history) {
     }
 
     let opened = false;
-    for (let attempt = 0; attempt < Math.min(4, affordable.length); attempt++) {
+    let preparedId = null;
+    for (let attempt = 0; attempt < Math.min(MAX_MINERS_PER_WALLET, affordable.length); attempt++) {
       if (opened) break; // escrow is committed to a channel; never open a second one on the same funds
       const candidate = affordable[attempt];
       const escrowFlop = escrowFor(candidate);
@@ -589,6 +595,7 @@ async function executeDirectComputeSessions(api, addresses, history) {
               const offer = args[0];
               const channelId = offerChannelId(api.genesisHash.toHex(), item.pair.address, candidate.miner, offer.nonce.toString());
               opened = true;
+              preparedId = channelId;
               history.openChannels = [...(history.openChannels || []), { channelId, miner: candidate.miner, escrow: maxFlop.toString(), at: new Date().toISOString() }];
               saveHistory(history);
               const intent = { channelId };
@@ -603,24 +610,30 @@ async function executeDirectComputeSessions(api, addresses, history) {
           new Promise((_, reject) => setTimeout(() => reject(new Error(`Direct session exceeded ${SESSION_GUARD_MS / 60000} min guard`)), SESSION_GUARD_MS))
         ]);
         settledCount++;
-        log(`[DirectSession] [${item.role}] SETTLED! Voucher eligible spend recorded! Channel: ${result.channelId} | SettleTx: ${result.settleTx} | Reply: ${(result.reply || '').slice(0, 80)}`);
+        // result.channelId is raw bytes. A cooperative settle (SettledResult) pays the miner now and counts toward the
+        // faucet refill; a force-settle (SettlementPostedResult) pays only after its challenge window.
+        const channelHex = u8aToHex(result.channelId);
+        const minerPaidRaw = result.settlement && 'minerPaid' in result.settlement ? BigInt(result.settlement.minerPaid.toString()) : null;
+        const minerPaidFlop = minerPaidRaw === null ? null : Number(minerPaidRaw / (10n ** 15n)) / 1000;
+        log(`[DirectSession] [${item.role}] ${minerPaidRaw === null ? 'FORCE-SETTLED (pays after the challenge window)' : `SETTLED! Miner paid ${minerPaidFlop} FLOP`} | Channel: ${channelHex} | SettleTx: ${result.settleTx} | Reply: ${(result.reply || '').slice(0, 80)}`);
         history.sessions.push({
           role: item.role,
           miner: candidate.miner,
           model: candidate.model,
-          channelId: String(result.channelId),
+          channelId: channelHex,
+          minerPaidFlop,
           settleTx: result.settleTx,
           escrowFlop,
           timestamp: new Date().toISOString()
         });
         await alertStep(() => alerts.sessionSettled({
-          role: item.role, model: candidate.model, minerName: candidate.name, escrowFlop, channelId: result.channelId, settleTx: result.settleTx
+          role: item.role, model: candidate.model, minerName: candidate.name, escrowFlop, channelId: channelHex, settleTx: result.settleTx, minerPaidFlop
         }));
         const note = cleanReply(result.reply);
         if (brief && note.length >= 40) {
           fs.writeFileSync(COMMENTARY_FILE, JSON.stringify({
-            id: String(result.channelId), text: note, model: candidate.model, minerName: candidate.name,
-            miner: candidate.miner, channelId: String(result.channelId), settleTx: result.settleTx,
+            id: channelHex, text: note, model: candidate.model, minerName: candidate.name,
+            miner: candidate.miner, channelId: channelHex, settleTx: result.settleTx,
             escrowFlop, wallet: item.role, prices: brief.prices, dataAsOf: brief.asOf, createdAt: new Date().toISOString()
           }, null, 2));
           log(`[DirectSession] [${item.role}] Market note written for the oracle to publish (${note.length} chars).`);
@@ -629,6 +642,22 @@ async function executeDirectComputeSessions(api, addresses, history) {
       } catch (err) {
         log(`[DirectSession] [${item.role}] Session notice on ${candidate.name}: ${err.message}`);
         skippedMiners.add(candidate.miner);
+        // The open was rejected at finality (another agent took the offer, the miner was full...): no channel exists,
+        // so the escrow never left. Try the next miner if the wallet can still afford a session after the lost fee.
+        if (opened && err instanceof FinalizedTransactionError && preparedId) {
+          try {
+            const raw = await api.query.computeChannel.channels(preparedId);
+            const { freeFlop: left } = await getFreeFlop(api, item.pair.address);
+            const next = affordable[attempt + 1];
+            if (!raw.isSome && next && escrowFor(next) + feeReserveFor(mult) + (item.rescueFund || 0) <= left) {
+              log(`[DirectSession] [${item.role}] Open was rejected and no channel exists; ${left} FLOP left, trying the next miner.`);
+              opened = false;
+              preparedId = null;
+            }
+          } catch (checkErr) {
+            log(`[DirectSession] [${item.role}] Could not check the rejected open (${checkErr.message}); not retrying this cycle.`);
+          }
+        }
       }
       await sleep(1000);
     }
@@ -854,6 +883,11 @@ export async function runDevnetCycle() {
     history.lastRun = new Date().toISOString();
     history.headBlock = header.number.toString();
     saveHistory(history);
+    try {
+      return { mult: Number(BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString()) / (10n ** 15n)) / 1000 };
+    } catch {
+      return { mult: null };
+    }
   } finally {
     await api.disconnect();
   }
@@ -888,15 +922,18 @@ async function main() {
   let cycle = 1;
   while (Date.now() < endTime) {
     log(`--- Cycle #${cycle} Starting ---`);
+    let mult = null;
     try {
-      await runDevnetCycle();
+      ({ mult } = (await runDevnetCycle()) || {});
     } catch (err) {
       log(`Cycle #${cycle} error: ${err.message}`);
     }
     const remainingMs = endTime - Date.now();
     if (remainingMs <= 0) break;
 
-    const waitMs = Math.min(intervalMinutes * 60 * 1000, remainingMs);
+    const fast = mult != null && mult < FAST_CHECK_BELOW_MULT;
+    if (fast) log(`Fees at ${mult.toFixed(2)}x (below ${FAST_CHECK_BELOW_MULT}x): checking again in ${FAST_CHECK_MINUTES} minutes.`);
+    const waitMs = Math.min((fast ? Math.min(FAST_CHECK_MINUTES, intervalMinutes) : intervalMinutes) * 60 * 1000, remainingMs);
     log(`Sleeping for ${Math.round(waitMs / 60000)} minutes until next Devnet cycle...`);
     await sleep(waitMs);
     cycle++;

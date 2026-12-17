@@ -213,12 +213,20 @@ export class FleetAlerts {
     await this.save();
   }
 
-  async sessionSettled({ role, model, minerName, escrowFlop, channelId, settleTx }) {
+  // minerPaidFlop is null for a force-settle: the miner is paid only after the challenge window, so the channel stays
+  // tracked and the refill cannot unlock yet.
+  async sessionSettled({ role, model, minerName, escrowFlop, channelId, settleTx, minerPaidFlop = null }) {
     if (!this.enabled) return;
     await this.ready();
+    const where = `${safe(model)} (miner ${safe(minerName)})`;
+    const ids = `Channel ${safe(channelId)}, settle tx ${safe(settleTx)}.`;
+    if (minerPaidFlop == null) {
+      await this.raise([`**${cap(role)}'s session was force-settled** on ${where}. The miner did not settle it with us, so the ${flop(escrowFlop)} is paid out only after the challenge window, and the refill cannot unlock until then.\n\n${ids}`]);
+      return;
+    }
     delete this.unsavedChannels[channelId];
     if (this.state) delete this.state.channels[channelId];
-    await this.raise([`**${cap(role)} finished a paid session.** It spent ${flop(escrowFlop)} on ${safe(model)} (miner ${safe(minerName)}).\n\nChannel ${safe(channelId)}, settle tx ${safe(settleTx)}. The runner now asks the faucet for a refill.`]);
+    await this.raise([`**${cap(role)} finished a paid session.** It spent ${flop(escrowFlop)} on ${where}; the miner was paid ${flop(minerPaidFlop)}.\n\n${ids} The runner now asks the faucet for a refill (it needs 0.425 FLOP paid to miners).`]);
   }
 
   async grantReceived({ role, amount, txHash }) {

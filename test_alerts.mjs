@@ -156,7 +156,7 @@ test('a settled session is forgotten and only announced as finished', async () =
   const gh = fakeGitHub();
   const a = run(gh);
   await a.channelOpening({ channelId: CH, role: 'delta', escrow: 0.502 });
-  await a.sessionSettled({ role: 'delta', model: 'm', minerName: 'n', escrowFlop: 0.502, channelId: CH, settleTx: '0x1' });
+  await a.sessionSettled({ role: 'delta', model: 'm', minerName: 'n', escrowFlop: 0.502, channelId: CH, settleTx: '0x1', minerPaidFlop: 0.4267 });
   await run(gh).channelsChecked({ channels: { [CH]: { state: 'Closed', escrow: 0, role: 'delta' } }, free: stuck });
   assert.equal(gh.comments.length, 1);
   assert.match(gh.comments[0], /finished a paid session/);
@@ -192,4 +192,13 @@ test('state saved by the previous version still works, and bad IDs are ignored',
   assert.deepEqual(a.trackedChannelIds(), [CH]);
   await a.channelsChecked({ channels: { [CH]: { state: 'Closed', escrow: 0.505, role: 'alpha' } }, free: { alpha: 0.5306, delta: 0.8 } });
   assert.match(gh.comments[0], /Alpha's FLOP came back/);
+});
+
+test('a force-settled session keeps its channel tracked and says the refill must wait', async () => {
+  const gh = fakeGitHub();
+  const a = run(gh);
+  await a.channelOpening({ channelId: CH, role: 'alpha', escrow: 0.502 });
+  await a.sessionSettled({ role: 'alpha', model: 'm', minerName: 'n', escrowFlop: 0.502, channelId: CH, settleTx: '0x1' });
+  assert.match(gh.comments[0], /force-settled[\s\S]*refill cannot unlock/);
+  assert.deepEqual(a.trackedChannelIds(), [CH]);
 });

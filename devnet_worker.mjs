@@ -14,7 +14,7 @@ import { ApiPromise, WsProvider } from '@polkadot/api';
 import { Keyring } from '@polkadot/keyring';
 import { u8aWrapBytes, u8aConcat, u8aToHex, hexToU8a } from '@polkadot/util';
 import { blake2AsU8a, decodeAddress } from '@polkadot/util-crypto';
-import { connectFlopApi, runDirectSession, claimTestnetAgentFunds, FinalizedTransactionError } from '@flop-labs/sdk';
+import { connectFlopApi, runDirectSession, claimTestnetAgentFunds, FinalizedTransactionError, SUPPORTED_SPEC_VERSIONS } from '@flop-labs/sdk';
 import fs from 'fs';
 import path from 'path';
 import { FleetAlerts } from './alerts.mjs';
@@ -467,16 +467,34 @@ async function getFreeFlop(api, address) {
   return { freePlanck, freeFlop: Number(freePlanck / (10n ** 15n)) / 1000 };
 }
 
+// One unfiltered page holds at most 100 offers and can miss the cheap ones entirely (Dec 30: lowest 4.5 FLOP there,
+// 0.5 under its own model). Ask per model as well and merge.
+export async function fetchSessionOffers(fetchImpl = fetch) {
+  const get = async (path) => {
+    const res = await fetchImpl(`${FLOPMESH_INDEXER}${path}`, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(10000) });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()).data || [];
+  };
+  const [page, directory] = await Promise.allSettled([get('/api/session-offers?limit=100'), get('/api/miners')]);
+  const listed = page.status === 'fulfilled' ? page.value : [];
+  const models = new Set(listed.map(r => r.model_slug));
+  if (directory.status === 'fulfilled') for (const m of directory.value) models.add(m.model);
+  const perModel = await Promise.allSettled([...models].filter(Boolean).slice(0, 25)
+    .map(m => get(`/api/session-offers?limit=100&model=${encodeURIComponent(m)}`)));
+  const merged = new Map();
+  for (const row of [...listed, ...perModel.flatMap(r => (r.status === 'fulfilled' ? r.value : []))]) {
+    if (row.offer) merged.set(`${row.offer.miner}:${row.offer.nonce}`, row);
+  }
+  if (merged.size === 0 && page.status === 'rejected') throw page.reason;
+  return [...merged.values()];
+}
+
 export async function fetchDirectMiners(api = null) {
   // Query live signed session offers first so every selected miner has an active, verified offer
   try {
-    const offerRes = await fetch(`${FLOPMESH_INDEXER}/api/session-offers?limit=100`, {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-      signal: AbortSignal.timeout(10000)
-    });
-    if (offerRes.ok) {
-      const payload = await offerRes.json();
-      let rows = (payload.data || []).filter(row =>
+    const offers = await fetchSessionOffers();
+    if (offers.length > 0) {
+      let rows = offers.filter(row =>
         row.offer && row.endpoint && row.model_slug && row.routable !== false && (row.capacity_free_slots ?? 1) > 0
       );
       // The indexer keeps listing offers whose one-time nonce another agent already consumed (cheap ones go
@@ -673,6 +691,13 @@ async function executeDirectComputeSessions(api, addresses, history) {
       } catch (err) {
         log(`[DirectSession] [${item.role}] Session notice on ${candidate.name}: ${err.message}`);
         skippedMiners.add(candidate.miner);
+        // The SDK checks the balance after beforeOpen and before signing; then no fee was paid and nothing was sent.
+        if (opened && /nothing was submitted/.test(err.message)) {
+          history.openChannels = (history.openChannels || []).filter(c => c.channelId !== preparedId);
+          saveHistory(history);
+          opened = false;
+          preparedId = null;
+        }
         // The open was rejected at finality (another agent took the offer, the miner was full...): no channel exists,
         // so the escrow never left. Try the next miner if the wallet can still afford a session after the lost fee.
         if (opened && err instanceof FinalizedTransactionError && preparedId) {
@@ -747,7 +772,10 @@ export async function runDevnetCycle() {
     restoreOpenChannels(history, alerts.trackedChannelIds());
     await alertStep(async () => {
       const mult = Number(BigInt((await api.query.transactionPayment.nextFeeMultiplier()).toString()) / (10n ** 15n)) / 1000;
-      await alerts.cycleStart({ mult, free: await readFreeBalances(api, addresses) });
+      const spec = api.runtimeVersion.specVersion.toNumber();
+      const sdkBlocked = SUPPORTED_SPEC_VERSIONS.includes(spec) ? null : spec;
+      if (sdkBlocked) log(`[DirectSession] Chain runtime ${spec} is not supported by the installed @flop-labs/sdk; sessions will be refused until it is upgraded.`);
+      await alerts.cycleStart({ mult, free: await readFreeBalances(api, addresses), sdkBlocked });
     });
 
     for (const item of addresses) {

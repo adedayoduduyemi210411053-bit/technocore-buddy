@@ -202,3 +202,11 @@ test('a force-settled session keeps its channel tracked and says the refill must
   assert.match(gh.comments[0], /force-settled[\s\S]*refill cannot unlock/);
   assert.deepEqual(a.trackedChannelIds(), [CH]);
 });
+
+test('a chain upgrade past our SDK alerts once per version, across restarts', async () => {
+  const gh = fakeGitHub();
+  for (const sdkBlocked of [null, 1014059, 1014059, null, 1014060]) await run(gh).cycleStart({ mult: 100, free: {}, sdkBlocked });
+  assert.equal(gh.comments.length, 2);
+  assert.match(gh.comments[0], /runtime 1014059/);
+  assert.match(gh.comments[1], /runtime 1014060/);
+});

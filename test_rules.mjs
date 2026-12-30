@@ -1,7 +1,7 @@
 // Offline tests for the session fee gate and the Delta -> Alpha top-up. Run: node --test test_rules.mjs
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sessionMaxMult, sessionCostFlop, bootstrapTopUp } from './devnet_worker.mjs';
+import { sessionMaxMult, sessionCostFlop, bootstrapTopUp, fetchSessionOffers } from './devnet_worker.mjs';
 
 const ESCROW = 0.502;
 const alpha = 0.6806; // balances on 2026-12-25
@@ -53,4 +53,16 @@ test('with a 10 FLOP refill Alpha can run a session at 100x and still pay its ow
   const cost = sessionCostFlop({ selfRescue: true }, 100, ESCROW);
   assert.ok(cost < 3.5 && cost <= 10, `cost ${cost}`);
   assert.ok(cost > ESCROW + 0.014 * 100, 'keeps the timeout fee aside');
+});
+
+test('offers missing from the first page are found under their own model', async () => {
+  const row = (miner, model_slug) => ({ offer: { miner, nonce: '1' }, model_slug });
+  const reply = (data) => ({ ok: true, json: async () => ({ data }) });
+  const fake = async (url) => {
+    if (url.includes('model=cheap')) return reply([row('m2', 'cheap')]);
+    if (url.includes('model=')) return { ok: false, status: 500 };
+    return url.includes('/api/miners') ? reply([{ model: 'cheap' }]) : reply([row('m1', 'pricey')]);
+  };
+  assert.deepEqual((await fetchSessionOffers(fake)).map(r => r.offer.miner), ['m1', 'm2']);
+  await assert.rejects(fetchSessionOffers(async () => ({ ok: false, status: 503 })), /503/);
 });

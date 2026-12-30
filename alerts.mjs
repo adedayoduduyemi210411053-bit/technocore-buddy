@@ -2,7 +2,8 @@
  * Fleet alerts: posts to one GitHub issue when something real happens on testnet, so GitHub emails the owner.
  * The same issue remembers open channels, so a restarted runner can still refund a session it abandoned.
  *
- * Alerts: fees fall below 25x, a stuck channel closes, a paid session settles, a faucet grant arrives.
+ * Alerts: fees fall below 25x, a stuck channel closes, a paid session settles, a faucet grant arrives,
+ * the chain upgrades past what our SDK supports (every session is refused until the SDK is upgraded).
  *
  * The runner starts from a fresh checkout every ~5.5 hours, so the state needed to avoid repeat alerts is kept
  * in a hidden comment in the issue body (editing a body sends no email). Only an issue opened by
@@ -35,6 +36,13 @@ export function feeEvents(state, mult) {
   if (mult >= FEE_ALERT_BELOW) return [];
   state.feeLow = true;
   return [`**Fees dropped to ${mult.toFixed(1)}x** (alert level: ${FEE_ALERT_BELOW}x).\n\nThe runner is trying on its own: Delta tops Alpha up to one session's worth at today's fee, and Alpha opens a session.`];
+}
+
+// sdkBlocked: the chain's runtime version when the installed SDK refuses it, else null. One alert per version.
+export function sdkEvents(state, sdkBlocked) {
+  if (!sdkBlocked || state.sdkBlocked === sdkBlocked) return [];
+  state.sdkBlocked = sdkBlocked;
+  return [`**The chain upgraded and our SDK is too old for it** (runtime ${Number(sdkBlocked)}).\n\nNo session can open until \`@flop-labs/sdk\` is upgraded. This one needs a fix: tell Claude.`];
 }
 
 // channels: { id: { state, escrow, role } } as read from the chain; free: each wallet's free balance now.
@@ -88,7 +96,7 @@ export function parseState(body) {
 
 export function renderBody(state, owner) {
   return `@${owner} The testnet runner comments here when something real happens:\n\n` +
-    `- fees drop below ${FEE_ALERT_BELOW}x\n- stuck FLOP comes back\n- a paid session finishes\n- a faucet grant arrives\n\n` +
+    `- fees drop below ${FEE_ALERT_BELOW}x\n- stuck FLOP comes back\n- a paid session finishes\n- a faucet grant arrives\n- the chain upgrades and our SDK needs an update\n\n` +
     'It stays quiet otherwise. To stop the emails, unsubscribe from this issue.\n\n' +
     `<!-- fleet-state:${JSON.stringify(state)} -->`;
 }
@@ -181,9 +189,9 @@ export class FleetAlerts {
   }
 
   // Start of a cycle, before any faucet claim.
-  async cycleStart({ mult, free }) {
+  async cycleStart({ mult, free, sdkBlocked = null }) {
     if (!(await this.ready())) return;
-    const events = [...feeEvents(this.state, mult), ...lateGrantEvents(this.state, free)];
+    const events = [...sdkEvents(this.state, sdkBlocked), ...feeEvents(this.state, mult), ...lateGrantEvents(this.state, free)];
     Object.assign(this.state.free, free);
     await this.raise(events);
   }
